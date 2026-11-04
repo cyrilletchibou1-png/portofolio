@@ -31,12 +31,12 @@ const ROLES = [
 const DESCRIPTION =
   "Je conçois et développe des applications web et mobiles, de l’API jusqu’à l’interface. J’aime les projets propres, rapides et utiles.";
 
-const STACK = ["Next.js", "Django", "React Native", "PostgreSQL"];
+const STACK = ["Next.js", "Django", "React Native", "PostgreSQL",'github','Docker','SonarQube','Sonarscanner'];
 
 const SOCIALS = [
-  { label: "github", href: "https://github.com/ton-pseudo" },
-  { label: "linkedin", href: "https://www.linkedin.com/in/ton-profil" },
-  { label: "email", href: "mailto:ton@email.com" },
+  { label: "github", href: "https://github.com/cyrilletchibou1-png" },
+  { label: "linkedin", href: "https://www.linkedin.com/in/cyrille-tchibou-816a693b5/" },
+  { label: "email", href: "mailto:cyrilletchibou1@gmail.com" },
 ];
 
 /* ============================================================

@@ -27,7 +27,7 @@ const PROMPT = "> whoami";
 const PROFILE = [
   { key: "nom", value: NAME },
   { key: "rôle", value: "développeur full-stack" },
-  { key: "base", value: "Afrique / Remote" },
+  { key: "base", value: "Afrique / cameroun" },
   { key: "focus", value: "web, mobile, API" },
 ];
 

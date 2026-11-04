@@ -115,28 +115,6 @@ const PROJECTS: Project[] = [
     link: "",
     links: [],
   },
-  {
-    id: "portfolio",
-    title: "Ce portfolio",
-    category: "web",
-    short: "Portfolio animé : fond WebGL, scroll fluide et animations GSAP.",
-    description: [
-      "Mon portfolio, construit avec Next.js. Le fond est un shader WebGL, le défilement est lissé par Lenis et les animations sont pilotées par GSAP et ScrollTrigger.",
-      "J’y ai travaillé l’accessibilité (mouvement réduit, navigation au clavier) et la performance (qualité adaptative du fond).",
-    ],
-    features: [
-      "Fond de vagues en shader WebGL",
-      "Animations liées au scroll avec GSAP",
-      "Menu mobile plein écran animé",
-    ],
-    stack: ["Next.js", "GSAP", "Lenis", "WebGL", "Tailwind CSS"],
-    year: "2026",
-    role: "Conception et développement",
-    status: "En ligne",
-    image: "",
-    link: "",
-    links: [],
-  },
 ];
 
 const pad = (n: number) => String(n).padStart(2, "0");

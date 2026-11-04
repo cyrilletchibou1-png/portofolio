@@ -339,10 +339,11 @@ export default function Projects() {
              ====================================================== */
 
           const grid = q(".proj-grid")[0] as HTMLElement | undefined;
-          const orb = q(".proj-orb")[0] as SVGCircleElement | undefined;
-          const halo = q(".proj-orb-halo")[0] as SVGCircleElement | undefined;
-          const glows = q(".beam-glow") as SVGPathElement[];
-          const cores = q(".beam-core") as SVGPathElement[];
+         const orb = q(".proj-orb")[0] as unknown as SVGCircleElement | undefined;
+const halo = q(".proj-orb-halo")[0] as unknown as SVGCircleElement | undefined;
+
+const glows = q(".beam-glow") as unknown as SVGPathElement[];
+const cores = q(".beam-core") as unknown as SVGPathElement[];
           const scans = q(".proj-scan") as HTMLElement[];
           const flashes = q(".proj-flash") as HTMLElement[];
 

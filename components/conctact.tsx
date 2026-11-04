@@ -635,9 +635,9 @@ export default function Contact() {
         const car = q(".ct-car")[0] as HTMLElement | undefined;
         const form = q(".ct-form")[0] as HTMLElement | undefined;
         const grid = q(".ct-grid")[0] as HTMLElement | undefined;
-        const body = q(".ct-body")[0] as SVGGElement | undefined;
-        const wheelF = q(".ct-wheel-f")[0] as SVGGElement | undefined;
-        const wheelR = q(".ct-wheel-r")[0] as SVGGElement | undefined;
+      const body = q(".ct-body")[0] as unknown as SVGGElement | undefined;
+const wheelF = q(".ct-wheel-f")[0] as unknown as SVGGElement | undefined;
+const wheelR = q(".ct-wheel-r")[0] as unknown as SVGGElement | undefined;
         const prompt = q(".ct-prompt")[0] as HTMLElement | undefined;
 
         if (!stage || !car || !form || !grid || !body || !wheelF || !wheelR) {

@@ -78,11 +78,52 @@ const READ = "rgba(255,255,255,0.68)";
 const MARQUEE_BASE = 60;
 const MARQUEE_BOOST = 10;
 
+// Lissage des animations liées au scroll. Lenis lisse déjà le scroll :
+// garde ces valeurs petites, sinon on lisse deux fois et ça devient mou.
+const SCRUB_READ = 0.25;
+const SCRUB_TOSS = 0.3;
+const SCRUB_CARD = 0.25;
+
 // Caractères utilisés pendant le décodage de la fiche.
 const GLYPHS = "!<>-_\\/[]{}=+*^?#01";
 
 // Arrivée très freinée en fin de course pour les ancres Lenis.
 const easeOutExpo = (t: number) => (t === 1 ? 1 : 1 - Math.pow(2, -10 * t));
+
+/* ============================================================
+   OUTILS
+   ============================================================ */
+
+// Envoie une onde de choc dans les vagues (voir Waves.tsx) depuis un élément.
+let lastPulse = 0;
+function pulseFrom(el: Element) {
+  const now = performance.now();
+  if (now - lastPulse < 600) return;
+  lastPulse = now;
+  const r = el.getBoundingClientRect();
+  window.dispatchEvent(
+    new CustomEvent("waves:pulse", {
+      detail: {
+        x: (r.left + r.width / 2) / window.innerWidth,
+        y: 1 - (r.top + r.height / 2) / window.innerHeight,
+      },
+    })
+  );
+}
+
+// Ressort amorti : la vitesse reste continue quand la cible change,
+// bien plus doux qu'une interpolation exponentielle.
+type Spring = { v: number; vel: number };
+function spring(s: Spring, target: number, smoothTime: number, dt: number) {
+  const omega = 2 / smoothTime;
+  const x = omega * dt;
+  const e = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+  const change = s.v - target;
+  const temp = (s.vel + omega * change) * dt;
+  s.vel = (s.vel - omega * temp) * e;
+  s.v = target + (change + temp) * e;
+  return s.v;
+}
 
 /* ============================================================
    CARTES « LANCÉES » AU SCROLL
@@ -111,7 +152,8 @@ function addThrow(
   card: HTMLElement,
   at: number,
   from: Throw,
-  rest: number
+  rest: number,
+  onImpact?: () => void
 ) {
   const flash = card.querySelector<HTMLElement>(".service-flash");
   const D = 1.1;
@@ -152,6 +194,9 @@ function addThrow(
       at + D * 0.62 + 0.06
     );
   }
+
+  // l'impact fait aussi onduler les vagues du fond
+  if (onImpact) tl.call(onImpact, [], at + D * 0.62);
 }
 
 /* Décodage : le texte se résout de gauche à droite, le reste est brouillé. */
@@ -321,6 +366,8 @@ export default function About() {
   const lenis = useLenis((l) => {
     scroll.current.v = l.velocity;
     scroll.current.t = performance.now();
+    // garde ScrollTrigger parfaitement synchronisé avec Lenis
+    ScrollTrigger.update();
   });
 
   useGSAP(
@@ -362,6 +409,12 @@ export default function About() {
             if (prompt) prompt.textContent = PROMPT;
             return;
           }
+
+          // un impact de carte n'envoie une onde que si on descend la page
+          const impact = (el: HTMLElement) => {
+            if (scroll.current.v < -0.5) return;
+            pulseFrom(el);
+          };
 
           /* ======================================================
              1. INTRO « TERMINAL » (une seule fois)
@@ -442,7 +495,7 @@ export default function About() {
                 trigger: readEl,
                 start: "top 78%",
                 end: "bottom 48%",
-                scrub: 0.4,
+                scrub: SCRUB_READ,
               },
             });
 
@@ -473,6 +526,7 @@ export default function About() {
              Grand écran : la section s'épingle et les cartes sont
              lancées l'une après l'autre, liées au scroll.
              Mobile : chaque carte est lancée à son arrivée.
+             Chaque impact fait onduler les vagues du fond.
              ====================================================== */
 
           const throwEl = q(".about-throw")[0] as HTMLElement | undefined;
@@ -487,7 +541,7 @@ export default function About() {
                   start: "center center",
                   end: () => `+=${window.innerHeight * 1.6}`,
                   pin: true,
-                  scrub: 0.6,
+                  scrub: SCRUB_TOSS,
                   anticipatePin: 1,
                   invalidateOnRefresh: true,
                 },
@@ -508,7 +562,8 @@ export default function About() {
                   card,
                   0.15 + i * 0.75,
                   THROW_WIDE[i % THROW_WIDE.length],
-                  REST[i % REST.length]
+                  REST[i % REST.length],
+                  () => impact(card)
                 )
               );
 
@@ -540,7 +595,7 @@ export default function About() {
                     trigger: card,
                     start: "top 105%",
                     end: "top 55%",
-                    scrub: 0.5,
+                    scrub: SCRUB_CARD,
                     invalidateOnRefresh: true,
                   },
                 });
@@ -549,19 +604,27 @@ export default function About() {
                   card,
                   0,
                   THROW_NARROW[i % THROW_NARROW.length],
-                  REST[i % REST.length]
+                  REST[i % REST.length],
+                  () => impact(card)
                 );
               });
             }
           }
 
-          /* ---------- la fiche flotte doucement ---------- */
-          gsap.to(".about-float", {
+          /* ---------- la fiche flotte doucement (en pause hors écran) ---------- */
+          const floatTween = gsap.to(".about-float", {
             y: -12,
             duration: 3.2,
             ease: "sine.inOut",
             yoyo: true,
             repeat: -1,
+          });
+          ScrollTrigger.create({
+            trigger: root,
+            start: "top bottom",
+            end: "bottom top",
+            onToggle: (self) =>
+              self.isActive ? floatTween.play() : floatTween.pause(),
           });
 
           /* ======================================================
@@ -572,6 +635,8 @@ export default function About() {
              - il s'incline selon la vitesse
              - les trois blocs du bas se penchent légèrement
              - il ne tourne que quand la section est à l'écran
+             Vitesse et sens passent par des ressorts amortis :
+             plus aucun à-coup quand le scroll démarre ou s'arrête.
              ====================================================== */
 
           const track = q(".about-track")[0] as HTMLElement | undefined;
@@ -581,6 +646,9 @@ export default function About() {
           if (track) {
             const group = track.firstElementChild as HTMLElement | null;
             const state = { x: 0, v: 0, dir: -1 };
+            const vSpring: Spring = { v: 0, vel: 0 };
+            const dirSpring: Spring = { v: -1, vel: 0 };
+            let wanted = -1;
             let groupW = 1;
             let wrap = gsap.utils.wrap(-1, 0);
             let active = false;
@@ -617,13 +685,14 @@ export default function About() {
 
               // Lenis n'émet rien quand le scroll s'arrête : on laisse retomber.
               const target = performance.now() - t < 140 ? v : 0;
-              state.v += (target - state.v) * Math.min(1, dt * 9);
+              state.v = spring(vSpring, target, 0.2, dt);
 
-              // le sens ne bascule que sur un vrai mouvement, et en douceur
-              if (Math.abs(state.v) > 0.6) {
-                const wanted = state.v > 0 ? -1 : 1;
-                state.dir += (wanted - state.dir) * Math.min(1, dt * 5);
-              }
+              // le sens ne change que sur un vrai mouvement, puis glisse en douceur
+              if (Math.abs(state.v) > 0.6) wanted = state.v > 0 ? -1 : 1;
+              state.dir = Math.max(
+                -1,
+                Math.min(1, spring(dirSpring, wanted, 0.35, dt))
+              );
 
               const speed = MARQUEE_BASE + Math.abs(state.v) * MARQUEE_BOOST;
               state.x = wrap(state.x + state.dir * speed * dt);
@@ -741,10 +810,25 @@ export default function About() {
     { scope: container }
   );
 
-  /* Ancres : trajet plus long, très freiné à l'arrivée. */
-  const goTo = (e: MouseEvent<HTMLAnchorElement>, id: string) => {
+  /* Ancres : trajet plus long, très freiné à l'arrivée.
+     Chaque clic envoie aussi une onde de choc dans les vagues. */
+  const goTo = (
+    e: MouseEvent<HTMLAnchorElement>,
+    id: string,
+    filter?: string
+  ) => {
     if (!lenis) return; // sans Lenis, l’ancre native prend le relais
     e.preventDefault();
+    pulseFrom(e.currentTarget);
+
+    // crochet facultatif : ta section Projets peut écouter cet évènement
+    // pour pré-filtrer ses projets (web, mobile, api)
+    if (filter) {
+      window.dispatchEvent(
+        new CustomEvent("projets:filter", { detail: { category: filter } })
+      );
+    }
+
     lenis.scrollTo(`#${id}`, {
       offset: -70,
       duration: 1.6,
@@ -888,9 +972,32 @@ export default function About() {
                 <p className="relative mt-2 text-base leading-relaxed text-white/60">
                   {text}
                 </p>
+
+                {/* la carte devient une porte d'entrée vers les projets */}
+                <a
+                  href="#projets"
+                  onClick={(e) => goTo(e, "projets", label)}
+                  className="relative mt-4 inline-block font-mono text-xs text-red-500/80 transition-colors hover:text-red-400"
+                >
+                  voir les projets {label} ↗
+                </a>
               </li>
             ))}
           </ul>
+        </div>
+
+        {/* sortie de section : invite à continuer */}
+        <div className="mt-14 flex justify-center">
+          <a
+            href="#projets"
+            onClick={(e) => goTo(e, "projets")}
+            className="about-magnet inline-flex items-center gap-3 font-mono text-sm text-white/50 transition-colors hover:text-red-500"
+          >
+            <span>&gt; suite : projets</span>
+            <span aria-hidden className="inline-block animate-bounce">
+              ↓
+            </span>
+          </a>
         </div>
       </div>
     </section>

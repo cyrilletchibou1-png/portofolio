@@ -31,13 +31,585 @@ const ROLES = [
 const DESCRIPTION =
   "Je conçois et développe des applications web et mobiles, de l’API jusqu’à l’interface. J’aime les projets propres, rapides et utiles.";
 
-const STACK = ["Next.js", "Django", "React Native", "PostgreSQL",'github','Docker','SonarQube','Sonarscanner'];
+const STACK = ["Next.js", "Django", "React Native", "PostgreSQL",'github','Docker','linux','réseaux et sécurité'];
 
 const SOCIALS = [
   { label: "github", href: "https://github.com/cyrilletchibou1-png" },
   { label: "linkedin", href: "https://www.linkedin.com/in/cyrille-tchibou-816a693b5/" },
   { label: "email", href: "mailto:cyrilletchibou1@gmail.com" },
 ];
+
+/* ============================================================
+   RÉGLAGES DU SCANNER (photo WebGL)
+   ============================================================ */
+
+const GL_MAX_DPR = 2;
+const GL_TEX_MAX = 1400; // taille max (px) de la texture envoyee au GPU
+
+const GL_INTRO_DELAY = 0.8; // secondes avant le premier scan
+const GL_INTRO_TIME = 2.4; // duree du premier scan (haut -> bas)
+const GL_LOOP_WAIT = 3.0; // pause apres le premier scan
+const GL_LOOP_PERIOD = 6.0; // un nouveau scan toutes les X secondes
+const GL_LOOP_SWEEP = 2.2; // duree de chaque nouveau scan
+
+// Cadre de la cible verrouillee : [x, y, largeur, hauteur]
+// en fraction de la photo (0 a 1, y = 0 en bas). Ajuste-le pour
+// qu'il tombe sur ton visage.
+const GL_TARGET: [number, number, number, number] = [0.5, 0.66, 0.44, 0.34];
+
+/* ============================================================
+   SHADERS (ASCII uniquement : WebGL est strict sur les caracteres)
+   ============================================================ */
+
+const VERT = `
+attribute vec2 a_pos;
+void main() {
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+`;
+
+const FRAG = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+uniform sampler2D u_tex;
+uniform vec2 u_res;
+uniform float u_dpr;
+uniform float u_imgAspect;
+uniform float u_time;
+uniform vec2 u_mouse;
+uniform float u_hover;
+uniform float u_line;    // position de la ligne de scan (0 = bas, 1 = haut)
+uniform float u_lineOn;  // 1 si la ligne est visible
+uniform float u_done;    // 1 quand le premier scan est termine
+uniform float u_lock;    // apparition de la cible verrouillee
+uniform vec4 u_target;   // x, y, largeur, hauteur (0..1)
+
+const vec3 GREEN = vec3(0.12, 1.0, 0.38);
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+// equivalent de object-fit: cover + object-position: top
+vec2 cover(vec2 uv) {
+  float ratio = u_res.x / u_res.y / u_imgAspect;
+  vec2 t = uv;
+  if (ratio > 1.0) {
+    t.y = 1.0 - (1.0 - uv.y) / ratio;
+  } else {
+    t.x = 0.5 + (uv.x - 0.5) * ratio;
+  }
+  return t;
+}
+
+float lumAt(vec2 p) {
+  vec3 c = texture2D(u_tex, cover(p)).rgb;
+  return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// detection de contours (Sobel) : donne l'aspect fil de fer
+float sobel(vec2 p, vec2 px) {
+  float tl = lumAt(p + vec2(-px.x,  px.y));
+  float t  = lumAt(p + vec2( 0.0,   px.y));
+  float tr = lumAt(p + vec2( px.x,  px.y));
+  float l  = lumAt(p + vec2(-px.x,  0.0));
+  float r  = lumAt(p + vec2( px.x,  0.0));
+  float bl = lumAt(p + vec2(-px.x, -px.y));
+  float b  = lumAt(p + vec2( 0.0,  -px.y));
+  float br = lumAt(p + vec2( px.x, -px.y));
+  float gx = -tl - 2.0 * l - bl + tr + 2.0 * r + br;
+  float gy = -tl - 2.0 * t - tr + bl + 2.0 * b + br;
+  return length(vec2(gx, gy));
+}
+
+// repere en L : q = distance au coin (en px), arm = longueur, t = epaisseur
+float bracket(vec2 q, float arm, float t) {
+  float h = (1.0 - smoothstep(t - 0.5, t + 0.5, abs(q.y)))
+          * step(-t, q.x) * step(q.x, arm);
+  float v = (1.0 - smoothstep(t - 0.5, t + 0.5, abs(q.x)))
+          * step(-t, q.y) * step(q.y, arm);
+  return max(h, v);
+}
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res;
+  vec2 css = u_res / u_dpr;               // taille du cadre en px CSS
+  vec2 p = gl_FragCoord.xy / u_dpr;       // pixel courant en px CSS
+
+  // curseur (en px CSS)
+  vec2 m = u_mouse * css;
+  vec2 dm = p - m;
+  float rm = length(dm);
+
+  // loupe legere + decalage "glitch" au passage de la ligne
+  float dy = uv.y - u_line;
+  vec2 s = uv;
+  float fall = exp(-(rm * rm) / 4900.0) * u_hover;
+  s -= (uv - u_mouse) * fall * 0.06;
+  s.x += sin(uv.y * 60.0 + u_time * 30.0) * 0.003 * exp(-dy * dy * 1600.0) * u_lineOn;
+
+  vec3 raw = texture2D(u_tex, cover(s)).rgb;
+  float lum = dot(raw, vec3(0.299, 0.587, 0.114));
+
+  // zone deja scannee (au-dessus de la ligne) et traine lumineuse
+  float mask = max(u_done, smoothstep(0.0, 0.012, dy));
+  float trail = dy > 0.0 ? exp(-dy * 9.0) : 0.0;
+  trail *= u_lineOn * u_done;
+
+  // vue fil de fer verte
+  float ed = 0.0;
+  if (mask < 0.999 || trail > 0.01) {
+    ed = smoothstep(0.25, 1.1, sobel(s, 1.6 / u_res));
+  }
+  vec3 wire = GREEN * (ed * 1.1 + lum * 0.20) + vec3(0.0, 0.015, 0.008);
+
+  // vue scannee : photo en couleurs, legerement verdie, avec lignes fines
+  vec3 scanned = raw * vec3(0.90, 1.03, 0.93);
+  scanned *= 0.95 + 0.05 * sin(p.y * 2.1);
+
+  vec3 col = mix(wire, scanned, mask);
+  col += wire * trail * 0.9;
+
+  // ligne de scan
+  float core = exp(-(dy * dy) * 160000.0);
+  float glow = dy > 0.0 ? exp(-dy * 14.0) * 0.30 : exp(dy * 40.0) * 0.18;
+  col += GREEN * (core * 1.3 + glow) * u_lineOn;
+  col += vec3(0.6, 1.0, 0.7) * core * 0.4 * u_lineOn;
+
+  /* ---------- reperes verts ---------- */
+
+  float hud = 0.0;
+
+  // grille (plus visible tant que la zone n'est pas scannee)
+  vec2 gp = abs(fract(p / 32.0 - 0.5) - 0.5) * 32.0;
+  float grid = 1.0 - smoothstep(0.0, 1.0, min(gp.x, gp.y));
+  hud += grid * mix(0.10, 0.035, mask);
+
+  // regles graduees : bord gauche et bord haut
+  float lenY = mod(floor(p.y / 12.0), 5.0) < 0.5 ? 14.0 : 7.0;
+  float tickL = step(fract(p.y / 12.0), 0.09) * step(p.x, lenY);
+  float lenX = mod(floor(p.x / 12.0), 5.0) < 0.5 ? 14.0 : 7.0;
+  float tickT = step(fract(p.x / 12.0), 0.09) * step(css.y - p.y, lenX);
+  hud += (tickL + tickT) * 0.7;
+
+  // reperes d'angle du cadre
+  vec2 q = min(p, css - p) - vec2(14.0);
+  hud += bracket(q, 30.0, 1.6);
+
+  // cible verrouillee (cadre + croix au centre)
+  vec2 tc = u_target.xy * css;
+  vec2 th = u_target.zw * css * 0.5;
+  vec2 qt = th - abs(p - tc);
+  vec2 dc = abs(p - tc);
+  float plus = max(
+    step(dc.y, 0.7) * step(dc.x, 9.0) * step(3.0, dc.x),
+    step(dc.x, 0.7) * step(dc.y, 9.0) * step(3.0, dc.y)
+  );
+  float lockPulse = 0.8 + 0.2 * sin(u_time * 5.0);
+  hud += (bracket(qt, 20.0, 1.6) + plus * 0.8) * u_lock * lockPulse;
+
+  // reticule qui suit le curseur
+  float ring = 1.0 - smoothstep(0.7, 1.5, abs(rm - 22.0));
+  float arms = step(min(abs(dm.x), abs(dm.y)), 0.7) * step(12.0, rm) * step(rm, 36.0);
+  float cdot = 1.0 - smoothstep(1.2, 2.2, rm);
+  hud += (ring + arms + cdot) * u_hover;
+
+  col += GREEN * hud * 0.85;
+
+  // vignette + grain
+  vec2 vc = uv - 0.5;
+  col *= 1.0 - dot(vc, vc) * 0.9;
+  col += (hash12(gl_FragCoord.xy + floor(u_time * 24.0)) - 0.5) * 0.025;
+
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+/* ============================================================
+   PHOTO EN MODE SCANNER (WebGL)
+   ============================================================ */
+
+function PhotoGL({
+  src,
+  alt,
+  label,
+}: {
+  src: string;
+  alt: string;
+  label: string;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const statusRef = useRef<HTMLSpanElement>(null);
+  const coordsRef = useRef<HTMLSpanElement>(null);
+  const [fallback, setFallback] = useState(false);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const reduce = window.matchMedia(
+      "(prefers-reduced-motion: reduce)"
+    ).matches;
+
+    let disposed = false;
+    let loaded: HTMLImageElement | null = null;
+    let teardown: (() => void) | null = null;
+
+    const setup = (img: HTMLImageElement): (() => void) | null => {
+      const gl = canvas.getContext("webgl", {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+      });
+      if (!gl) return null;
+
+      const compile = (type: number, source: string) => {
+        const shader = gl.createShader(type);
+        if (!shader) return null;
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+          console.error(gl.getShaderInfoLog(shader));
+          gl.deleteShader(shader);
+          return null;
+        }
+        return shader;
+      };
+
+      const vert = compile(gl.VERTEX_SHADER, VERT);
+      const frag = compile(gl.FRAGMENT_SHADER, FRAG);
+      const program = gl.createProgram();
+      const buffer = gl.createBuffer();
+      const texture = gl.createTexture();
+      if (!vert || !frag || !program || !buffer || !texture) return null;
+
+      gl.attachShader(program, vert);
+      gl.attachShader(program, frag);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        console.error(gl.getProgramInfoLog(program));
+        return null;
+      }
+      gl.useProgram(program);
+
+      // un grand triangle qui couvre tout le cadre
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array([-1, -1, 3, -1, -1, 3]),
+        gl.STATIC_DRAW
+      );
+      const position = gl.getAttribLocation(program, "a_pos");
+      gl.enableVertexAttribArray(position);
+      gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+
+      /* ---------- texture (reduite via un canvas 2D) ---------- */
+
+      const scale = Math.min(
+        1,
+        GL_TEX_MAX / Math.max(img.naturalWidth, img.naturalHeight)
+      );
+      const tw = Math.max(1, Math.round(img.naturalWidth * scale));
+      const th = Math.max(1, Math.round(img.naturalHeight * scale));
+      const src2d = document.createElement("canvas");
+      src2d.width = tw;
+      src2d.height = th;
+      const ctx = src2d.getContext("2d");
+      if (!ctx) return null;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, 0, 0, tw, th);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        src2d
+      );
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+      /* ---------- uniforms ---------- */
+
+      const uRes = gl.getUniformLocation(program, "u_res");
+      const uDpr = gl.getUniformLocation(program, "u_dpr");
+      const uTime = gl.getUniformLocation(program, "u_time");
+      const uMouse = gl.getUniformLocation(program, "u_mouse");
+      const uHover = gl.getUniformLocation(program, "u_hover");
+      const uLine = gl.getUniformLocation(program, "u_line");
+      const uLineOn = gl.getUniformLocation(program, "u_lineOn");
+      const uDone = gl.getUniformLocation(program, "u_done");
+      const uLock = gl.getUniformLocation(program, "u_lock");
+
+      gl.uniform1i(gl.getUniformLocation(program, "u_tex"), 0);
+      gl.uniform1f(
+        gl.getUniformLocation(program, "u_imgAspect"),
+        img.naturalWidth / img.naturalHeight
+      );
+      gl.uniform4f(
+        gl.getUniformLocation(program, "u_target"),
+        ...GL_TARGET
+      );
+
+      /* ---------- textes (mis a jour sans re-render React) ---------- */
+
+      let lastStatus = "";
+      const setStatus = (s: string) => {
+        if (s === lastStatus) return;
+        lastStatus = s;
+        if (statusRef.current) statusRef.current.textContent = s;
+      };
+      const pad = (n: number) =>
+        String(Math.max(0, Math.round(n))).padStart(3, "0");
+
+      /* ---------- curseur ---------- */
+
+      let targetX = 0.5;
+      let targetY = 0.5;
+      let mouseX = 0.5;
+      let mouseY = 0.5;
+      let targetHover = 0;
+      let hover = 0;
+
+      const onPointerMove = (e: PointerEvent) => {
+        const r = canvas.getBoundingClientRect();
+        targetX = (e.clientX - r.left) / r.width;
+        targetY = 1 - (e.clientY - r.top) / r.height;
+        targetHover = 1;
+        if (coordsRef.current) {
+          coordsRef.current.textContent = `X ${pad(e.clientX - r.left)} Y ${pad(
+            e.clientY - r.top
+          )}`;
+        }
+      };
+      const onPointerLeave = () => {
+        targetHover = 0;
+        if (coordsRef.current) coordsRef.current.textContent = "X --- Y ---";
+      };
+      canvas.addEventListener("pointermove", onPointerMove, { passive: true });
+      canvas.addEventListener("pointerleave", onPointerLeave);
+
+      /* ---------- rendu ---------- */
+
+      const sweep = (k: number) =>
+        k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+
+      let time = 0;
+      let last = 0;
+
+      const render = (now: number) => {
+        const dt = last ? Math.min((now - last) / 1000, 0.1) : 1 / 60;
+        last = now;
+
+        let line = 1.1; // au-dessus de la photo : rien n'est encore scanne
+        let lineOn = 0;
+        let done = 0;
+        let lock = 0;
+        let pct = 0;
+
+        if (reduce) {
+          done = 1;
+          lock = 1;
+        } else {
+          time += dt;
+          const k = 1 - Math.exp(-dt * 8);
+          mouseX += (targetX - mouseX) * k;
+          mouseY += (targetY - mouseY) * k;
+          hover += (targetHover - hover) * (1 - Math.exp(-dt * 4));
+
+          const t = time - GL_INTRO_DELAY;
+
+          if (t >= 0 && t < GL_INTRO_TIME) {
+            // premier scan : la photo se revele de haut en bas
+            const e = sweep(t / GL_INTRO_TIME);
+            line = 1.05 - e * 1.1;
+            lineOn = 1;
+            pct = e * 100;
+          } else if (t >= GL_INTRO_TIME) {
+            done = 1;
+            lock = Math.min(Math.max((t - GL_INTRO_TIME - 0.2) / 0.6, 0), 1);
+
+            // nouveaux passages de la ligne, de temps en temps
+            const phase = t - GL_INTRO_TIME - GL_LOOP_WAIT;
+            if (phase >= 0) {
+              const u = phase % GL_LOOP_PERIOD;
+              if (u < GL_LOOP_SWEEP) {
+                const e = sweep(u / GL_LOOP_SWEEP);
+                line = 1.05 - e * 1.1;
+                lineOn = 1;
+                pct = e * 100;
+              }
+            }
+          }
+        }
+
+        setStatus(
+          lineOn ? `SCAN ${Math.round(pct)}%` : done ? "SCAN OK" : "SCAN 0%"
+        );
+
+        gl.uniform1f(uTime, time);
+        gl.uniform2f(uMouse, mouseX, mouseY);
+        gl.uniform1f(uHover, hover);
+        gl.uniform1f(uLine, line);
+        gl.uniform1f(uLineOn, lineOn);
+        gl.uniform1f(uDone, done);
+        gl.uniform1f(uLock, lock);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      };
+
+      /* ---------- taille ---------- */
+
+      const resize = () => {
+        const dpr = Math.min(window.devicePixelRatio || 1, GL_MAX_DPR);
+        const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+        const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+        if (canvas.width === w && canvas.height === h) return;
+        canvas.width = w;
+        canvas.height = h;
+        gl.viewport(0, 0, w, h);
+        gl.uniform2f(uRes, w, h);
+        gl.uniform1f(uDpr, w / (canvas.clientWidth || 1));
+        render(performance.now()); // le canvas vient d'etre efface
+      };
+
+      const ro = new ResizeObserver(resize);
+      ro.observe(canvas);
+
+      /* ---------- boucle (en pause hors ecran) ---------- */
+
+      let raf = 0;
+      const loop = (now: number) => {
+        raf = requestAnimationFrame(loop);
+        render(now);
+      };
+      const start = () => {
+        if (!raf) {
+          last = 0;
+          raf = requestAnimationFrame(loop);
+        }
+      };
+      const stop = () => {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      };
+
+      resize();
+      let io: IntersectionObserver | null = null;
+      if (reduce) {
+        render(performance.now());
+      } else {
+        io = new IntersectionObserver(([entry]) =>
+          entry.isIntersecting ? start() : stop()
+        );
+        io.observe(canvas);
+      }
+
+      return () => {
+        stop();
+        io?.disconnect();
+        ro.disconnect();
+        canvas.removeEventListener("pointermove", onPointerMove);
+        canvas.removeEventListener("pointerleave", onPointerLeave);
+        gl.deleteTexture(texture);
+        gl.deleteBuffer(buffer);
+        gl.deleteProgram(program);
+        gl.deleteShader(vert);
+        gl.deleteShader(frag);
+      };
+    };
+
+    /* ---------- perte / restauration du contexte ---------- */
+
+    const onLost = (e: Event) => {
+      e.preventDefault();
+      teardown?.();
+      teardown = null;
+    };
+    const onRestored = () => {
+      if (loaded && !disposed) teardown = setup(loaded);
+    };
+    canvas.addEventListener("webglcontextlost", onLost);
+    canvas.addEventListener("webglcontextrestored", onRestored);
+
+    /* ---------- chargement de l'image ---------- */
+
+    const img = new window.Image();
+    img.decoding = "async";
+    img.onload = () => {
+      if (disposed) return;
+      loaded = img;
+      teardown = setup(img);
+      if (!teardown) setFallback(true);
+    };
+    img.onerror = () => {
+      if (!disposed) setFallback(true);
+    };
+    img.src = src;
+
+    return () => {
+      disposed = true;
+      img.onload = null;
+      img.onerror = null;
+      canvas.removeEventListener("webglcontextlost", onLost);
+      canvas.removeEventListener("webglcontextrestored", onRestored);
+      teardown?.();
+    };
+  }, [src]);
+
+  // plan B : l'image classique si WebGL n'est pas disponible
+  if (fallback) {
+    return (
+      <Image
+        src={src}
+        alt={alt}
+        fill
+        priority
+        sizes="(min-width: 1024px) 28rem, 70vw"
+        className="object-cover object-top"
+      />
+    );
+  }
+
+  return (
+    <>
+      <canvas
+        ref={canvasRef}
+        role="img"
+        aria-label={alt}
+        className="absolute inset-0 block h-full w-full"
+      />
+
+      {/* textes du scanner (HTML, par-dessus le canvas) */}
+      <div
+        aria-hidden
+        className="pointer-events-none absolute inset-0 font-mono text-[9px] uppercase tracking-widest text-green-400 sm:text-[10px]"
+      >
+        <span ref={statusRef} className="absolute left-6 top-5">
+          SCAN 0%
+        </span>
+        <span className="absolute right-6 top-5 hidden sm:block">
+          ID // {label}
+        </span>
+        <span ref={coordsRef} className="absolute bottom-6 right-6 text-green-400/80">
+          X --- Y ---
+        </span>
+      </div>
+    </>
+  );
+}
 
 /* ============================================================
    EFFET MACHINE À ÉCRIRE
@@ -104,13 +676,10 @@ function PhotoFrame() {
         {/* cadre */}
         <div className="relative aspect-[4/5] overflow-hidden rounded-2xl border border-red-500/30 bg-black/40 shadow-[0_0_60px_-15px_rgba(255,40,60,0.5)]">
           {PHOTO ? (
-            <Image
+            <PhotoGL
               src={PHOTO}
               alt={`Portrait de ${NAME}`}
-              fill
-              priority
-              sizes="(min-width: 1024px) 28rem, 70vw"
-              className="object-cover object-top"
+              label={NAME.toUpperCase().replace(/\s+/g, "-")}
             />
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-gradient-to-br from-red-950/60 to-black text-white/40">

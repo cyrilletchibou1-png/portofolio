@@ -22,6 +22,7 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "@types/three": "^0.187.0",
     "daisyui": "^5.7.50",
     "tailwindcss": "^4",
     "typescript": "^5"

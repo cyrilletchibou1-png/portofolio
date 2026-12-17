@@ -120,7 +120,7 @@ const PROJECTS: Project[] = [
 const pad = (n: number) => String(n).padStart(2, "0");
 
 /* ============================================================
-   RÉGLAGES DE LA FOUDRE
+   RÉGLAGES DE LA FOUDRE ET DE LA POUSSIÈRE D'ÉTOILES
    ============================================================ */
 
 // Intensité du flash plein écran lors d'un grand éclair (0 = aucun, 1 = max).
@@ -135,6 +135,13 @@ const HAPTICS = true;
 const AMBIENT_MIN = 3.5;
 const AMBIENT_MAX = 7;
 
+// Quantité de poussière d'étoiles : 0 = aucune, 1 = normal, 1.6 = beaucoup.
+const STARDUST = 1;
+
+// Durée de la descente du précurseur (la lueur fine qui trace le chemin
+// avant le vrai coup de foudre), en secondes.
+const LEADER_TIME = 0.12;
+
 type RGB = [number, number, number];
 type BoltColor = { w: number; core: RGB; mid: RGB; glow: RGB };
 
@@ -147,12 +154,38 @@ const BOLT_COLORS: BoltColor[] = [
   { w: 0.14, core: [230, 251, 255], mid: [82, 217, 255], glow: [26, 140, 255] }, // cyan
 ];
 
-// Nuage d'orage fixe en haut de l'écran, d'où partent les éclairs.
-const STORM_BG = [
-  "radial-gradient(ellipse 38% 58% at 28% 62%, rgba(62,66,86,0.9), transparent 72%)",
-  "radial-gradient(ellipse 44% 66% at 52% 40%, rgba(88,93,118,0.95), transparent 74%)",
-  "radial-gradient(ellipse 36% 54% at 76% 62%, rgba(58,62,84,0.9), transparent 72%)",
-].join(",");
+// La nébuleuse d'où partent les éclairs : bords qui s'estompent en douceur.
+const NEB_MASK =
+  "radial-gradient(ellipse 54% 64% at 50% 38%, #000 40%, transparent 100%)";
+
+const NEB_REGION = 120; // hauteur (px) de la nébuleuse dans son calque de 200 px
+
+/* ---------- petits outils ---------- */
+
+const GOLD: RGB = [255, 214, 120];
+const WHITE: RGB = [255, 255, 255];
+const TAU = Math.PI * 2;
+
+const rnd = (a: number, b: number) => a + Math.random() * (b - a);
+const clamp01 = (v: number) => Math.min(Math.max(v, 0), 1);
+const sstep = (a: number, b: number, x: number) => {
+  const t = clamp01((x - a) / (b - a));
+  return t * t * (3 - 2 * t);
+};
+const css = (c: RGB, a = 1) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+const lerpRGB = (a: RGB, b: RGB, t: number): RGB => [
+  a[0] + (b[0] - a[0]) * t,
+  a[1] + (b[1] - a[1]) * t,
+  a[2] + (b[2] - a[2]) * t,
+];
+// quantifie une couleur (8 niveaux par canal) pour limiter le cache des sprites
+const quant = (c: RGB): RGB => [
+  Math.min(255, Math.round(c[0] / 32) * 32),
+  Math.min(255, Math.round(c[1] / 32) * 32),
+  Math.min(255, Math.round(c[2] / 32) * 32),
+];
+// loi en cloche entre -1 et 1
+const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) / 1.5;
 
 const pickBolt = (): BoltColor => {
   const total = BOLT_COLORS.reduce((s, c) => s + c.w, 0);
@@ -164,37 +197,210 @@ const pickBolt = (): BoltColor => {
   return BOLT_COLORS[0];
 };
 
-const css = (c: RGB, a = 1) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+/* ---------- sprites lumineux (dessinés une fois, réutilisés) ---------- */
 
-/* ---------- géométrie d'un éclair ---------- */
+const sprites = new Map<string, HTMLCanvasElement>();
+
+// point lumineux : cœur blanc, halo coloré
+function glowSprite(rgb: RGB): HTMLCanvasElement {
+  const key = `g${rgb.join(",")}`;
+  const hit = sprites.get(key);
+  if (hit) return hit;
+  const s = document.createElement("canvas");
+  s.width = s.height = 64;
+  const g = s.getContext("2d");
+  if (g) {
+    const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    grad.addColorStop(0, "rgba(255,255,255,1)");
+    grad.addColorStop(0.16, css(rgb, 0.95));
+    grad.addColorStop(0.5, css(rgb, 0.28));
+    grad.addColorStop(1, css(rgb, 0));
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 64, 64);
+  }
+  sprites.set(key, s);
+  return s;
+}
+
+// étoile à quatre branches qui scintille
+function starSprite(rgb: RGB): HTMLCanvasElement {
+  const key = `s${rgb.join(",")}`;
+  const hit = sprites.get(key);
+  if (hit) return hit;
+  const s = document.createElement("canvas");
+  s.width = s.height = 64;
+  const g = s.getContext("2d");
+  if (g) {
+    g.beginPath();
+    g.moveTo(32, 0);
+    g.quadraticCurveTo(34.5, 29.5, 64, 32);
+    g.quadraticCurveTo(34.5, 34.5, 32, 64);
+    g.quadraticCurveTo(29.5, 34.5, 0, 32);
+    g.quadraticCurveTo(29.5, 29.5, 32, 0);
+    g.closePath();
+    const arms = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    arms.addColorStop(0, "rgba(255,255,255,1)");
+    arms.addColorStop(0.45, css(rgb, 0.85));
+    arms.addColorStop(1, css(rgb, 0));
+    g.fillStyle = arms;
+    g.fill();
+    const core = g.createRadialGradient(32, 32, 0, 32, 32, 11);
+    core.addColorStop(0, "rgba(255,255,255,1)");
+    core.addColorStop(1, css(rgb, 0));
+    g.fillStyle = core;
+    g.fillRect(0, 0, 64, 64);
+  }
+  sprites.set(key, s);
+  return s;
+}
+
+/* ---------- géométrie réaliste d'un éclair ---------- */
 
 type Pt = { x: number; y: number };
 
-const rnd = (a: number, b: number) => a + Math.random() * (b - a);
+// Repère propre à l'éclair : u court de la nuée (0) à l'impact (1), v est le
+// décalage latéral. Tout est en fraction de la longueur : si la carte bouge
+// pendant que la page défile, l'éclair s'étire avec elle.
+type V = { u: number; v: number };
 
-// décalages aléatoires de chaque sommet (0 aux deux extrémités)
-const makeJag = (n: number) =>
-  Array.from({ length: n + 1 }, (_, i) => (i === 0 || i === n ? 0 : rnd(-1, 1)));
+type Chan = {
+  pts: V[];
+  w: number; // épaisseur relative
+  start: number; // le précurseur atteint ce canal à cette progression (u)
+  depth: number; // 0 = canal principal, 1 = branche, 2 = sous-branche
+  bright: number; // luminosité relative
+};
 
-// ligne brisée de a vers b, dévoyée perpendiculairement par jag * amp
-function boltPath(a: Pt, b: Pt, jag: number[], amp: number) {
-  const n = jag.length - 1;
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const len = Math.hypot(dx, dy) || 1;
-  const nx = -dy / len;
-  const ny = dx / len;
-  const pts: Pt[] = [];
-  let d = "";
-  for (let i = 0; i <= n; i++) {
-    const t = i / n;
-    const off = jag[i] * amp * (0.35 + 0.65 * Math.sin(Math.PI * t));
-    const p = { x: a.x + dx * t + nx * off, y: a.y + dy * t + ny * off };
-    pts.push(p);
-    d += `${i === 0 ? "M" : "L"}${p.x.toFixed(1)} ${p.y.toFixed(1)} `;
+// Déplacement du point milieu, répété : c'est ainsi qu'on obtient le tracé
+// fractal, irrégulier à toutes les échelles, d'un vrai éclair.
+function displace(p0: V, p1: V, rough: number, minSeg: number): V[] {
+  let pts: V[] = [p0, p1];
+  let seg = Math.hypot(p1.u - p0.u, p1.v - p0.v);
+  let disp = seg * rough;
+  while (seg > minSeg) {
+    const next: V[] = [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const du = b.u - a.u;
+      const dv = b.v - a.v;
+      const len = Math.hypot(du, dv) || 1e-6;
+      const off = rnd(-1, 1) * disp;
+      next.push(a, {
+        u: (a.u + b.u) / 2 + (-dv / len) * off,
+        v: (a.v + b.v) / 2 + (du / len) * off,
+      });
+    }
+    next.push(pts[pts.length - 1]);
+    pts = next;
+    seg /= 2;
+    disp *= 0.55;
   }
-  return { d, pts };
+  return pts;
 }
+
+// canal principal + branches + sous-branches, comme dans un vrai orage
+function buildBolt(L0: number, narrow: boolean): Chan[] {
+  const minSeg = Math.max(5 / L0, 0.005);
+  const main = displace({ u: 0, v: 0 }, { u: 1, v: 0 }, 0.14, minSeg);
+  const chans: Chan[] = [{ pts: main, w: 1, start: 0, depth: 0, bright: 1 }];
+
+  const addBranches = (
+    src: V[],
+    depth: number,
+    count: number,
+    lenRange: [number, number],
+    dirAng: number,
+    bright: number,
+    w: number
+  ) => {
+    for (let i = 0; i < count; i++) {
+      const k = Math.floor(rnd(0.12, 0.85) * (src.length - 1));
+      const S = src[k];
+      // les branches repartent surtout vers le bas, jamais en arrière
+      const ang = dirAng + rnd(0.3, 0.9) * (Math.random() < 0.5 ? -1 : 1);
+      let len = rnd(lenRange[0], lenRange[1]);
+      let E: V = { u: S.u + Math.cos(ang) * len, v: S.v + Math.sin(ang) * len };
+      if (E.u > 0.98) {
+        len *= Math.max(0.2, (0.98 - S.u) / (E.u - S.u));
+        E = { u: S.u + Math.cos(ang) * len, v: S.v + Math.sin(ang) * len };
+      }
+      const pts = displace(S, E, 0.22, minSeg);
+      chans.push({ pts, w, start: S.u, depth, bright });
+
+      if (depth === 1 && Math.random() < 0.6) {
+        const dirB = Math.atan2(E.v - S.v, E.u - S.u);
+        addBranches(
+          pts,
+          2,
+          narrow ? 1 : 1 + Math.floor(Math.random() * 2),
+          [len * 0.3, len * 0.55],
+          dirB,
+          bright * 0.65,
+          w * 0.6
+        );
+      }
+    }
+  };
+
+  addBranches(main, 1, narrow ? 5 : 7, [0.1, 0.26], 0, 0.8, 0.5);
+  return chans;
+}
+
+// petites décharges qui montent du sol à la rencontre de l'éclair
+function makeStreamers(narrow: boolean): Pt[][] {
+  return Array.from({ length: narrow ? 3 : 5 }, () => {
+    const ang = -Math.PI / 2 + rnd(-0.95, 0.95);
+    const len = rnd(18, 46) * (narrow ? 0.8 : 1);
+    const pts: Pt[] = [{ x: 0, y: 0 }];
+    const n = 6;
+    for (let i = 1; i <= n; i++) {
+      const t = i / n;
+      pts.push({
+        x: Math.cos(ang) * len * t + rnd(-4, 4) * t,
+        y: Math.sin(ang) * len * t + rnd(-4, 4) * t,
+      });
+    }
+    return pts;
+  });
+}
+
+type BoltState = {
+  t: number;
+  c: BoltColor;
+  A: Pt;
+  chans: Chan[];
+  streamers: Pt[][];
+  getEnd: () => Pt;
+  narrow: boolean;
+};
+
+// Un éclair n'est pas un trait qui clignote : le précurseur descend par
+// petits bonds, puis le coup de retour éclaire tout le canal d'un coup,
+// suivi de coups secondaires de plus en plus faibles. [moment, intensité]
+const STROKES: Array<[number, number]> = [
+  [0, 1],
+  [0.07, 0.75],
+  [0.16, 0.9],
+  [0.28, 0.5],
+];
+
+type Dust = {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  age: number;
+  life: number;
+  delay: number;
+  size: number;
+  kind: 0 | 1; // 0 = poussière lumineuse, 1 = étoile scintillante
+  rgb: RGB;
+  ph: number;
+  sp: number;
+  g: number;
+  drag: number;
+};
 
 type StrikeOpts = {
   card: number; // index de la carte frappée
@@ -321,7 +527,7 @@ export default function Projects() {
   useEffect(() => setMounted(true), []);
 
   /* ============================================================
-     ANIMATIONS DE LA SECTION : intro + foudre
+     ANIMATIONS DE LA SECTION : intro + foudre + poussière d'étoiles
      ============================================================ */
 
   useGSAP(
@@ -418,64 +624,590 @@ export default function Projects() {
           }
 
           /* ======================================================
-             3. LA FOUDRE
-             Un nuage d'orage reste fixe en haut de l'écran. Quand une
-             carte arrive, un éclair coloré la frappe : l'écran s'illumine,
-             tremble, le téléphone vibre, et la carte apparaît sous
-             l'impact. De temps en temps, un éclair d'ambiance retombe
-             sur une carte déjà affichée.
+             3. LA FOUDRE ET LA POUSSIÈRE D'ÉTOILES
+             Une nébuleuse d'étoiles scintillantes reste fixe en haut de
+             l'écran. Quand une carte arrive, un précurseur descend par
+             bonds, puis un coup de foudre ramifié l'illumine d'un coup,
+             avec ses coups secondaires. À l'impact : décharges
+             ascendantes, onde de choc, et une gerbe de poussière d'étoiles
+             qui scintille, retombe et flotte longtemps. L'écran s'illumine,
+             tremble, le téléphone vibre.
              ====================================================== */
 
           const grid = q(".proj-grid")[0] as HTMLElement | undefined;
-          const svg = q(".bolt-svg")[0] as unknown as SVGSVGElement | undefined;
+          const fx = q(".bolt-fx")[0] as HTMLCanvasElement | undefined;
+          const nebCv = q(".proj-neb")[0] as HTMLCanvasElement | undefined;
           const flashEl = q(".bolt-flash")[0] as HTMLElement | undefined;
           const storm = q(".proj-storm")[0] as HTMLElement | undefined;
-          const stormLit = q(".proj-storm-lit")[0] as HTMLElement | undefined;
           const shakeEl = q(".proj-shake")[0] as HTMLElement | undefined;
-          const mainG = q(".bolt-main")[0] as unknown as SVGGElement | undefined;
-          const branchG = q(".bolt-branch")[0] as unknown as SVGGElement | undefined;
-          const ring = q(".bolt-ring")[0] as unknown as SVGCircleElement | undefined;
-          const hot = q(".bolt-hot")[0] as unknown as SVGCircleElement | undefined;
-          const path = (sel: string) =>
-            q(sel)[0] as unknown as SVGPathElement | undefined;
-          const pHalo = path(".bolt-halo");
-          const pMid = path(".bolt-mid");
-          const pCore = path(".bolt-core");
-          const pbHalo = path(".bolt-bhalo");
-          const pbMid = path(".bolt-bmid");
-          const pbCore = path(".bolt-bcore");
           const flashes = q(".proj-flash") as HTMLElement[];
           const charges = q(".proj-charge") as HTMLElement[];
 
+          const fctx = fx?.getContext("2d") ?? null;
+          const nctx = nebCv?.getContext("2d") ?? null;
+
           if (
-            grid && svg && flashEl && storm && stormLit && shakeEl &&
-            mainG && branchG && ring && hot &&
-            pHalo && pMid && pCore && pbHalo && pbMid && pbCore &&
-            items.length
+            grid && fx && nebCv && flashEl && storm && shakeEl &&
+            fctx && nctx && items.length
           ) {
-            // hauteur du nuage dans l'écran (sous la navbar)
+            // hauteur de la nébuleuse dans l'écran (sous la navbar)
             const emitterY = () =>
               Math.min(Math.max(window.innerHeight * 0.14, 88), 140);
+
+            // état de départ : rien de visible, cartes cachées
+            gsap.set([fx, flashEl], { autoAlpha: 0 });
+            gsap.set(cards, { opacity: 0, "--reveal": "0%" });
+
+            /* ---------- tailles des calques ---------- */
+
+            let vw = 0;
+            let vh = 0;
+            let nW = 0;
+            let nH = 0;
+
+            const sizeFx = () => {
+              const narrow = window.innerWidth < 768;
+              const dpr = Math.min(window.devicePixelRatio || 1, narrow ? 1.5 : 2);
+              vw = fx.clientWidth || window.innerWidth;
+              vh = fx.clientHeight || window.innerHeight;
+              fx.width = Math.round(vw * dpr);
+              fx.height = Math.round(vh * dpr);
+              fctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            };
+
+            const sizeNeb = () => {
+              const narrow = window.innerWidth < 768;
+              const dpr = Math.min(window.devicePixelRatio || 1, narrow ? 1.5 : 2);
+              nW = nebCv.clientWidth || 480;
+              nH = nebCv.clientHeight || 200;
+              nebCv.width = Math.round(nW * dpr);
+              nebCv.height = Math.round(nH * dpr);
+              nctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            };
 
             const placeStorm = () => {
               storm.style.top = `${emitterY() - 85}px`;
             };
+
+            const onResize = () => {
+              sizeFx();
+              sizeNeb();
+              placeStorm();
+            };
+            sizeFx();
+            sizeNeb();
             placeStorm();
-            window.addEventListener("resize", placeStorm);
-            cleanups.push(() =>
-              window.removeEventListener("resize", placeStorm)
+            window.addEventListener("resize", onResize);
+            cleanups.push(() => window.removeEventListener("resize", onResize));
+
+            /* ======================================================
+               A. LA NÉBULEUSE (poussière d'étoiles qui scintille)
+               ====================================================== */
+
+            const neb = {
+              lit: 0, // illumination par la foudre (0..1)
+              form: 0, // la nébuleuse « se forme » étoile par étoile (0..1)
+              tint: [255, 226, 70] as RGB, // couleur du dernier éclair
+            };
+
+            type Star = {
+              x: number;
+              y: number;
+              r: number;
+              ph: number;
+              sp: number;
+              col: number;
+              big: boolean;
+              k: number;
+            };
+            type Mote = {
+              x: number;
+              y: number;
+              vy: number;
+              ph: number;
+              age: number;
+              life: number;
+              size: number;
+            };
+
+            const narrowNow = () => window.innerWidth < 768;
+
+            const starCount = narrowNow() ? 70 : 120;
+            const stars: Star[] = Array.from({ length: starCount }, (_, i) => ({
+              x: clamp01(0.5 + gauss() * 0.38),
+              y: clamp01(0.5 + gauss() * 0.34),
+              r: rnd(0.5, 1.5),
+              ph: rnd(0, TAU),
+              sp: rnd(1.5, 5),
+              col: Math.random(),
+              big: Math.random() < 0.09,
+              k: i / starCount,
+            }));
+
+            const motes: Mote[] = Array.from(
+              { length: narrowNow() ? 16 : 26 },
+              () => ({
+                x: rnd(0.2, 0.8),
+                y: rnd(0.45, 0.8) * NEB_REGION,
+                vy: rnd(12, 30),
+                ph: rnd(0, TAU),
+                age: rnd(0, 3),
+                life: rnd(2.4, 4.2),
+                size: rnd(4, 9),
+              })
             );
 
-            // état de départ : rien de visible, cartes cachées
-            gsap.set([svg, flashEl], { autoAlpha: 0 });
-            gsap.set([mainG, branchG, ring, hot], { opacity: 0 });
-            gsap.set(cards, { opacity: 0, "--reveal": "0%" });
+            // grands nuages de poussière colorée, en dérive lente
+            const blobs = [
+              { x: 0.28, y: 0.6, r: 0.3, col: [110, 80, 255] as RGB, a: 0.2, sp: 0.15, ph: 0 },
+              { x: 0.5, y: 0.4, r: 0.34, col: [60, 130, 255] as RGB, a: 0.18, sp: 0.12, ph: 2 },
+              { x: 0.72, y: 0.62, r: 0.28, col: [210, 90, 255] as RGB, a: 0.18, sp: 0.18, ph: 4 },
+              { x: 0.5, y: 0.55, r: 0.2, col: [255, 190, 90] as RGB, a: 0.12, sp: 0.2, ph: 1 },
+            ];
 
-            const struck = items.map(() => false);
-            const queue: number[] = [];
-            let busy = false;
-            let first = true;
-            let activeRender: (() => void) | null = null;
+            const STAR_COLORS: RGB[] = [[210, 225, 255], [255, 240, 200]];
+
+            let nebClock = 0;
+            let nebOn = false;
+            let skipFrame = false;
+
+            const nebTick = (_t: number, delta: number) => {
+              // sur mobile : 30 images par seconde suffisent (batterie)
+              if (narrowNow()) {
+                skipFrame = !skipFrame;
+                if (skipFrame) return;
+              }
+              const dt = Math.min(delta, 60) / 1000;
+              nebClock += dt;
+
+              nctx.clearRect(0, 0, nW, nH);
+              nctx.globalCompositeOperation = "lighter";
+
+              const formA = Math.min(1, neb.form * 1.2);
+
+              // nuages de poussière
+              blobs.forEach((bl) => {
+                const cx = (bl.x + Math.sin(nebClock * bl.sp + bl.ph) * 0.03) * nW;
+                const cy = bl.y * NEB_REGION + Math.cos(nebClock * bl.sp * 0.8 + bl.ph) * 4;
+                const r = bl.r * nW;
+                const col = lerpRGB(bl.col, neb.tint, neb.lit * 0.75);
+                const a = bl.a * (1 + neb.lit * 1.6) * formA;
+                nctx.save();
+                nctx.translate(cx, cy);
+                nctx.scale(1, 0.62);
+                const g = nctx.createRadialGradient(0, 0, 0, 0, 0, r);
+                g.addColorStop(0, css(col, a));
+                g.addColorStop(0.5, css(col, a * 0.4));
+                g.addColorStop(1, css(col, 0));
+                nctx.fillStyle = g;
+                nctx.fillRect(-r, -r, r * 2, r * 2);
+                nctx.restore();
+              });
+
+              // étoiles qui scintillent (elles apparaissent une à une)
+              stars.forEach((s) => {
+                const vis = clamp01((neb.form - s.k * 0.8) / 0.2);
+                if (vis <= 0) return;
+                const tw = 0.5 + 0.5 * Math.sin(nebClock * s.sp + s.ph);
+                const a = Math.min(1, vis * (0.22 + 0.78 * tw) * (0.7 + neb.lit * 1.1));
+                const base =
+                  s.col < 0.55 ? STAR_COLORS[0] : s.col < 0.85 ? STAR_COLORS[1] : WHITE;
+                const col = quant(lerpRGB(base, neb.tint, neb.lit * 0.6));
+                const x = s.x * nW;
+                const y = s.y * NEB_REGION;
+                if (s.big) {
+                  const sz = 14 + 8 * tw;
+                  nctx.globalAlpha = a;
+                  nctx.drawImage(starSprite(col), x - sz / 2, y - sz / 2, sz, sz);
+                } else {
+                  const sz = s.r * 5 + tw * 2;
+                  nctx.globalAlpha = a;
+                  nctx.drawImage(glowSprite(col), x - sz / 2, y - sz / 2, sz, sz);
+                }
+              });
+
+              // poussière qui tombe doucement de la nébuleuse
+              motes.forEach((m) => {
+                m.age += dt;
+                if (m.age > m.life) {
+                  m.x = rnd(0.2, 0.8);
+                  m.y = rnd(0.45, 0.8) * NEB_REGION;
+                  m.age = 0;
+                  m.life = rnd(2.4, 4.2);
+                  m.vy = rnd(12, 30);
+                  m.size = rnd(4, 9);
+                }
+                m.y += m.vy * dt;
+                const x = (m.x + Math.sin(nebClock * 0.9 + m.ph) * 0.015) * nW;
+                const a = Math.sin(Math.PI * (m.age / m.life)) * 0.7 * formA;
+                const col = quant(lerpRGB(STAR_COLORS[1], neb.tint, 0.35 + neb.lit * 0.5));
+                nctx.globalAlpha = a;
+                nctx.drawImage(
+                  glowSprite(col),
+                  x - m.size / 2,
+                  m.y - m.size / 2,
+                  m.size,
+                  m.size
+                );
+              });
+              nctx.globalAlpha = 1;
+            };
+
+            const startNeb = () => {
+              if (nebOn) return;
+              nebOn = true;
+              gsap.ticker.add(nebTick);
+            };
+            const stopNeb = () => {
+              if (!nebOn) return;
+              nebOn = false;
+              gsap.ticker.remove(nebTick);
+            };
+
+            /* ======================================================
+               B. LE MOTEUR DE FOUDRE (calque plein écran)
+               ====================================================== */
+
+            const bolts: BoltState[] = [];
+            const dust: Dust[] = [];
+            let fxOn = false;
+            let fxClock = 0;
+
+            const spr = (
+              img: HTMLCanvasElement,
+              x: number,
+              y: number,
+              w: number,
+              h: number,
+              a: number
+            ) => {
+              if (a <= 0.003) return;
+              fctx.globalAlpha = Math.min(1, a);
+              fctx.drawImage(img, x - w / 2, y - h / 2, w, h);
+            };
+
+            const strokePoly = (
+              pts: Pt[],
+              from: number,
+              to: number,
+              w: number,
+              rgb: RGB,
+              a: number
+            ) => {
+              if (a <= 0.003 || to - from < 1) return;
+              fctx.beginPath();
+              fctx.moveTo(pts[from].x, pts[from].y);
+              for (let i = from + 1; i <= to; i++) fctx.lineTo(pts[i].x, pts[i].y);
+              fctx.lineWidth = w;
+              fctx.strokeStyle = css(rgb, Math.min(1, a));
+              fctx.stroke();
+            };
+
+            // quatre couches : halo large, lueur, corps coloré, cœur blanc brûlant
+            const layers = (
+              pts: Pt[],
+              from: number,
+              to: number,
+              w: number,
+              c: BoltColor,
+              b: number
+            ) => {
+              strokePoly(pts, from, to, w * 7, c.glow, 0.1 * b);
+              strokePoly(pts, from, to, w * 3.4, c.mid, 0.22 * b);
+              strokePoly(pts, from, to, w * 1.7, c.mid, 0.78 * b);
+              strokePoly(pts, from, to, w * 0.8, c.core, 1.05 * b);
+            };
+
+            const drawBolt = (s: BoltState) => {
+              const B = s.getEnd();
+              const dx = B.x - s.A.x;
+              const dy = B.y - s.A.y;
+              const L = Math.hypot(dx, dy) || 1;
+              const ux = dx / L;
+              const uy = dy / L;
+              const map = (p: V): Pt => ({
+                x: s.A.x + (ux * p.u - uy * p.v) * L,
+                y: s.A.y + (uy * p.u + ux * p.v) * L,
+              });
+
+              const T = LEADER_TIME;
+              const tt = s.t;
+              const c = s.c;
+              const baseW = s.narrow ? 1.6 : 2.2;
+
+              // luminosité et avancée du précurseur
+              let b: number;
+              let lead: number;
+              if (tt < T) {
+                // le précurseur descend par bonds successifs
+                const fs = (tt / T) * 14;
+                lead = (Math.floor(fs) + sstep(0, 0.35, fs - Math.floor(fs))) / 14;
+                b = 0.3;
+              } else {
+                lead = 1;
+                const d = tt - T;
+                b = 0.2 * Math.exp(-d * 2.4); // rémanence du canal
+                for (const [at, amp] of STROKES) {
+                  if (d >= at) b += amp * Math.exp(-(d - at) * 24);
+                }
+              }
+
+              fctx.lineCap = "round";
+              fctx.lineJoin = "round";
+              let head: Pt | null = null;
+
+              for (const ch of s.chans) {
+                const frac =
+                  ch.depth === 0 ? lead : clamp01((lead - ch.start) / 0.22);
+                if (frac <= 0) continue;
+                const bb = b * ch.bright;
+                if (bb < 0.01) continue;
+                const n = Math.max(2, Math.floor(ch.pts.length * frac));
+                const mp = ch.pts.slice(0, n).map(map);
+                const last = mp.length - 1;
+
+                if (ch.depth === 0) {
+                  head = mp[last];
+                  // le canal s'affine en descendant
+                  const chunks = 5;
+                  for (let k = 0; k < chunks; k++) {
+                    const from = Math.floor((last * k) / chunks);
+                    const to = Math.min(last, Math.floor((last * (k + 1)) / chunks) + 1);
+                    layers(mp, from, to, baseW * (1 - 0.07 * k), c, bb);
+                  }
+                } else {
+                  layers(mp, 0, last, baseW * ch.w, c, bb);
+                }
+              }
+
+              // pointe lumineuse du précurseur
+              if (tt < T && head) {
+                const sz = s.narrow ? 34 : 46;
+                spr(glowSprite(c.core), head.x, head.y, sz, sz, 0.85);
+              }
+
+              // décharges ascendantes (juste avant et après l'impact)
+              if (tt >= T - 0.04 && tt < T + 0.14) {
+                const sa = tt < T ? 0.7 : Math.max(0, 1 - (tt - T) / 0.14);
+                s.streamers.forEach((st) => {
+                  const sp = st.map((p) => ({ x: B.x + p.x, y: B.y + p.y }));
+                  strokePoly(sp, 0, sp.length - 1, 3, c.mid, 0.35 * sa);
+                  strokePoly(sp, 0, sp.length - 1, 1.2, c.core, 0.95 * sa);
+                });
+              }
+
+              // impact : point incandescent et onde de choc écrasée sur la surface
+              if (tt >= T) {
+                const d = tt - T;
+                const gsz = (s.narrow ? 90 : 130) * (0.6 + 0.4 * Math.min(b, 1.2));
+                spr(glowSprite(c.mid), B.x, B.y, gsz, gsz, Math.min(1, b * 0.9));
+                spr(glowSprite(c.core), B.x, B.y, gsz * 0.35, gsz * 0.35, Math.min(1, b));
+
+                if (d < 0.55) {
+                  const k = d / 0.55;
+                  const r = 6 + k * (s.narrow ? 90 : 130);
+                  fctx.beginPath();
+                  fctx.ellipse(B.x, B.y, r, r * 0.32, 0, 0, TAU);
+                  fctx.lineWidth = 3 * (1 - k) + 0.5;
+                  fctx.strokeStyle = css(c.mid, 0.8 * (1 - k) * (1 - k));
+                  fctx.stroke();
+                }
+              }
+              fctx.globalAlpha = 1;
+            };
+
+            const pickDustColor = (c: BoltColor): RGB => {
+              const r = Math.random();
+              return r < 0.3 ? c.core : r < 0.7 ? c.mid : r < 0.88 ? c.glow : r < 0.95 ? GOLD : WHITE;
+            };
+
+            const addDust = (d: Partial<Dust> & { x: number; y: number; rgb: RGB }) => {
+              dust.push({
+                vx: 0,
+                vy: 0,
+                age: 0,
+                life: 2,
+                delay: 0,
+                size: 12,
+                kind: 0,
+                ph: rnd(0, TAU),
+                sp: rnd(5, 14),
+                g: 0,
+                drag: 1,
+                ...d,
+              });
+            };
+
+            // Poussière d'étoiles : étincelles le long du canal (qui s'allument
+            // quand le précurseur passe), nuage de poussière lumineuse qui
+            // flotte, et gerbe de paillettes à l'impact.
+            const spawnStardust = (s: BoltState, big: boolean) => {
+              const B = s.getEnd();
+              const dx = B.x - s.A.x;
+              const dy = B.y - s.A.y;
+              const L = Math.hypot(dx, dy) || 1;
+              const ux = dx / L;
+              const uy = dy / L;
+              const map = (p: V): Pt => ({
+                x: s.A.x + (ux * p.u - uy * p.v) * L,
+                y: s.A.y + (uy * p.u + ux * p.v) * L,
+              });
+
+              const amount = (big ? 1 : 0.55) * STARDUST * (s.narrow ? 0.65 : 1);
+              const c = s.c;
+
+              // 1. étincelles le long de l'éclair
+              for (let i = 0; i < Math.round(70 * amount); i++) {
+                const ch = s.chans[Math.random() < 0.6 ? 0 : Math.floor(Math.random() * s.chans.length)];
+                const p = ch.pts[Math.floor(Math.random() * ch.pts.length)];
+                const pos = map(p);
+                const star = Math.random() < 0.45;
+                addDust({
+                  x: pos.x + rnd(-4, 4),
+                  y: pos.y + rnd(-4, 4),
+                  vx: rnd(-22, 22),
+                  vy: rnd(-40, 10),
+                  g: 30,
+                  drag: 0.8,
+                  life: rnd(1.2, 2.6),
+                  delay: Math.max(0, p.u) * LEADER_TIME + rnd(0, 0.06),
+                  size: star ? rnd(10, 22) : rnd(6, 14),
+                  kind: star ? 1 : 0,
+                  rgb: pickDustColor(c),
+                });
+              }
+
+              // 2. nuage de poussière lumineuse qui flotte autour de l'éclair
+              const main = s.chans[0].pts;
+              for (let i = 0; i < Math.round(36 * amount); i++) {
+                const p = main[Math.floor(Math.random() * main.length)];
+                const pos = map(p);
+                addDust({
+                  x: pos.x + rnd(-16, 16),
+                  y: pos.y + rnd(-16, 16),
+                  vx: rnd(-9, 9),
+                  vy: rnd(-12, 8),
+                  g: -2,
+                  drag: 0.5,
+                  life: rnd(2, 3.4),
+                  delay: p.u * LEADER_TIME + rnd(0.05, 0.2),
+                  size: rnd(10, 22),
+                  kind: 0,
+                  rgb: pickDustColor(c),
+                });
+              }
+
+              // 3. gerbe de paillettes à l'impact
+              for (let i = 0; i < Math.round(80 * amount); i++) {
+                const ang = -Math.PI * rnd(0.05, 0.95);
+                const speed = rnd(40, 300) * (Math.random() < 0.2 ? 1.4 : 1);
+                const star = Math.random() < 0.5;
+                addDust({
+                  x: B.x + rnd(-6, 6),
+                  y: B.y,
+                  vx: Math.cos(ang) * speed,
+                  vy: Math.sin(ang) * speed,
+                  g: 160,
+                  drag: 1.4,
+                  life: rnd(1, 2.6),
+                  delay: LEADER_TIME,
+                  size: star ? rnd(10, 22) : rnd(6, 14),
+                  kind: star ? 1 : 0,
+                  rgb: pickDustColor(c),
+                });
+              }
+
+              // 4. paillettes lentes qui flottent longtemps au-dessus de la carte
+              for (let i = 0; i < Math.round(20 * amount); i++) {
+                const ang = rnd(0, TAU);
+                const speed = rnd(8, 50);
+                addDust({
+                  x: B.x + rnd(-20, 20),
+                  y: B.y + rnd(-6, 6),
+                  vx: Math.cos(ang) * speed,
+                  vy: Math.sin(ang) * speed - 10,
+                  g: -6,
+                  drag: 0.9,
+                  life: rnd(2, 3.4),
+                  delay: LEADER_TIME + rnd(0, 0.15),
+                  size: rnd(8, 16),
+                  kind: Math.random() < 0.6 ? 1 : 0,
+                  rgb: pickDustColor(c),
+                });
+              }
+            };
+
+            const drawDust = (dt: number) => {
+              for (let i = dust.length - 1; i >= 0; i--) {
+                const p = dust[i];
+                if (p.delay > 0) {
+                  p.delay -= dt;
+                  continue;
+                }
+                p.age += dt;
+                if (p.age >= p.life) {
+                  dust.splice(i, 1);
+                  continue;
+                }
+                const k = Math.exp(-p.drag * dt);
+                p.vx *= k;
+                p.vy = p.vy * k + p.g * dt;
+                p.x += p.vx * dt;
+                p.y += p.vy * dt;
+
+                const fade =
+                  Math.min(1, p.age / 0.08) * Math.pow(1 - p.age / p.life, 1.4);
+                const tw = 0.5 + 0.5 * Math.sin(fxClock * p.sp + p.ph);
+                const a = fade * (0.35 + 0.65 * tw);
+
+                if (p.kind === 1) {
+                  const sz = p.size * (0.5 + 0.9 * tw);
+                  spr(starSprite(p.rgb), p.x, p.y, sz, sz, a);
+                  spr(glowSprite(p.rgb), p.x, p.y, sz * 1.2, sz * 1.2, a * 0.5);
+                } else {
+                  const sz = p.size * (0.85 + 0.3 * tw);
+                  spr(glowSprite(p.rgb), p.x, p.y, sz, sz, a * 0.9);
+                }
+              }
+              fctx.globalAlpha = 1;
+            };
+
+            const fxTick = (_t: number, delta: number) => {
+              const dt = Math.min(delta, 50) / 1000;
+              fxClock += dt;
+
+              fctx.clearRect(0, 0, vw, vh);
+              fctx.globalCompositeOperation = "lighter";
+
+              for (const s of bolts) {
+                s.t += dt;
+                drawBolt(s);
+              }
+              for (let i = bolts.length - 1; i >= 0; i--) {
+                if (bolts[i].t > 1.15) bolts.splice(i, 1);
+              }
+
+              drawDust(dt);
+
+              // plus rien à dessiner : le calque s'éteint et ne coûte plus rien
+              if (!bolts.length && !dust.length) stopFx();
+            };
+
+            const ensureFx = () => {
+              if (fxOn) return;
+              fxOn = true;
+              gsap.set(fx, { autoAlpha: 1 });
+              gsap.ticker.add(fxTick);
+            };
+            const stopFx = () => {
+              if (!fxOn) return;
+              fxOn = false;
+              gsap.ticker.remove(fxTick);
+              fctx.clearRect(0, 0, vw, vh);
+              gsap.set(fx, { autoAlpha: 0 });
+            };
+
+            /* ---------- l'écran le ressent ---------- */
 
             const revealInstant = (i: number) => {
               gsap.set(cards[i], {
@@ -487,14 +1219,13 @@ export default function Projects() {
             };
 
             // les cartes déjà visibles au chargement apparaissent sans éclair
+            const struck = items.map(() => false);
             items.forEach((el, i) => {
               if (el.getBoundingClientRect().top < window.innerHeight * 0.78) {
                 struck[i] = true;
                 revealInstant(i);
               }
             });
-
-            /* ---------- secousse de l'écran ---------- */
 
             const shake = (amp: number) => {
               gsap.killTweensOf(shakeEl);
@@ -512,8 +1243,6 @@ export default function Projects() {
                 .to(shakeEl, { x: 0, y: 0, duration: 0.09, ease: "power2.out" });
             };
 
-            /* ---------- vibration du téléphone ---------- */
-
             const haptic = () => {
               if (!HAPTICS) return;
               const nav = navigator as Navigator & {
@@ -528,7 +1257,7 @@ export default function Projects() {
               }
             };
 
-            /* ---------- un éclair ---------- */
+            /* ---------- un coup de foudre ---------- */
 
             const strike = (o: StrikeOpts) => {
               const W = window.innerWidth;
@@ -536,9 +1265,9 @@ export default function Projects() {
               const big = !!o.big;
               const c = o.color ?? pickBolt();
 
-              // départ : sous le nuage. Arrivée : le haut de la carte.
+              // départ : dans la nébuleuse. Arrivée : le haut de la carte.
               const cloudW = Math.min(W * 0.92, 520);
-              const a: Pt = {
+              const A: Pt = {
                 x: W / 2 + rnd(-0.1, 0.1) * cloudW,
                 y: emitterY() + 14,
               };
@@ -547,118 +1276,63 @@ export default function Projects() {
                 const r = items[o.card].getBoundingClientRect();
                 return {
                   x: r.left + r.width * endFrac,
-                  y: Math.max(r.top + 2, a.y + 40),
+                  y: Math.max(r.top + 2, A.y + 40),
                 };
               };
 
-              let b = getEnd();
-              const len0 = Math.hypot(b.x - a.x, b.y - a.y);
-              const n = Math.max(8, Math.min(30, Math.round(len0 / 22)));
-              let jag = makeJag(n);
-              const amp = Math.min(narrow ? 12 : 22, len0 * 0.05);
-              const branches = Array.from({ length: narrow ? 2 : 3 }, () => ({
-                k: Math.floor(rnd(0.25, 0.75) * n),
-                ang: rnd(0.45, 0.95) * (Math.random() < 0.5 ? -1 : 1),
-                len: rnd(0.1, 0.2),
-                jag: makeJag(5),
-              }));
+              const B0 = getEnd();
+              const L0 = Math.hypot(B0.x - A.x, B0.y - A.y);
+              if (L0 < 40) {
+                if (o.reveal) revealInstant(o.card);
+                o.onDone?.();
+                return;
+              }
 
-              // le tracé suit la carte à chaque image (si la page défile)
-              const render = () => {
-                b = getEnd();
-                const { d, pts } = boltPath(a, b, jag, amp);
-                pHalo.setAttribute("d", d);
-                pMid.setAttribute("d", d);
-                pCore.setAttribute("d", d);
-
-                const L = Math.hypot(b.x - a.x, b.y - a.y);
-                const dir = Math.atan2(b.y - a.y, b.x - a.x);
-                let bd = "";
-                branches.forEach((br) => {
-                  const s = pts[Math.min(br.k, pts.length - 1)];
-                  const ang = dir + br.ang;
-                  const e = {
-                    x: s.x + Math.cos(ang) * L * br.len,
-                    y: s.y + Math.sin(ang) * L * br.len,
-                  };
-                  bd += boltPath(s, e, br.jag, amp * 0.7).d;
-                });
-                pbHalo.setAttribute("d", bd);
-                pbMid.setAttribute("d", bd);
-                pbCore.setAttribute("d", bd);
-
-                ring.setAttribute("cx", b.x.toFixed(1));
-                ring.setAttribute("cy", b.y.toFixed(1));
-                hot.setAttribute("cx", b.x.toFixed(1));
-                hot.setAttribute("cy", b.y.toFixed(1));
+              // l'éclair et sa poussière d'étoiles
+              const state: BoltState = {
+                t: 0,
+                c,
+                A,
+                chans: buildBolt(L0, narrow),
+                streamers: makeStreamers(narrow),
+                getEnd,
+                narrow,
               };
+              bolts.push(state);
+              spawnStardust(state, big);
+              ensureFx();
 
-              // second coup : l'éclair se redessine un peu différemment
-              const reroll = () => {
-                jag = jag.map((v, i) =>
-                  i === 0 || i === n ? 0 : v * 0.35 + rnd(-0.65, 0.65)
-                );
-                branches.forEach((br) => {
-                  br.jag = makeJag(5);
-                });
-              };
+              // la nébuleuse s'allume avant même le coup (précurseur)
+              neb.tint = [c.mid[0], c.mid[1], c.mid[2]];
+              gsap.to(neb, {
+                lit: Math.max(neb.lit, 0.5),
+                duration: LEADER_TIME * 0.8,
+                ease: "none",
+                overwrite: "auto",
+              });
 
-              // couleurs et épaisseurs (plus fines sur mobile)
-              const stroke = (
-                p: SVGPathElement,
-                color: RGB,
-                alpha: number,
-                width: number
-              ) => {
-                p.setAttribute("stroke", css(color, alpha));
-                p.setAttribute("stroke-width", String(width));
-              };
-              stroke(pHalo, c.glow, 0.28, narrow ? 14 : 20);
-              stroke(pMid, c.mid, 0.75, narrow ? 5 : 7);
-              stroke(pCore, c.core, 1, narrow ? 2 : 2.6);
-              stroke(pbHalo, c.glow, 0.25, narrow ? 8 : 11);
-              stroke(pbMid, c.mid, 0.7, narrow ? 3 : 4);
-              stroke(pbCore, c.core, 1, narrow ? 1.2 : 1.5);
-              ring.setAttribute("stroke", css(c.mid, 0.9));
-              ring.setAttribute("stroke-width", narrow ? "2" : "3");
-              hot.setAttribute("fill", css(c.core, 0.95));
-
-              // lumière : plein écran (centrée sur l'impact) et nuage d'orage
-              flashEl.style.background = `radial-gradient(circle at ${b.x}px ${b.y}px, ${css(
+              // lumière : plein écran, centrée sur l'impact
+              flashEl.style.background = `radial-gradient(circle at ${B0.x}px ${B0.y}px, ${css(
                 c.core,
                 0.95
               )} 0%, ${css(c.mid, 0.6)} 26%, ${css(c.mid, 0.24)} 58%, ${css(
                 c.glow,
                 0.1
               )} 100%)`;
-              stormLit.style.background = `radial-gradient(ellipse 60% 75% at 50% 85%, ${css(
-                c.mid,
-                0.9
-              )}, ${css(c.glow, 0.3)} 45%, transparent 72%)`;
-
-              render();
-              activeRender = render;
-              gsap.ticker.add(render);
-
-              const finish = () => {
-                gsap.ticker.remove(render);
-                activeRender = null;
-                gsap.set([svg, flashEl], { autoAlpha: 0 });
-                gsap.set([mainG, branchG, ring, hot], { opacity: 0 });
-                o.onDone?.();
-              };
 
               const peak =
                 (o.flash ?? (big ? FLASH : 0.16)) * (narrow ? 0.9 : 1);
-              const bolts = [mainG, branchG];
 
-              const tl = gsap.timeline({ onComplete: finish });
+              const finish = () => {
+                gsap.set(flashEl, { autoAlpha: 0 });
+                o.onDone?.();
+              };
 
-              tl.set(svg, { autoAlpha: 1 }, 0)
-                .set(bolts, { opacity: 1 }, 0)
-                .set(ring, { attr: { r: 6 }, opacity: 0.95 }, 0)
-                .set(hot, { attr: { r: 16 }, opacity: 1 }, 0)
-                .set(flashEl, { autoAlpha: 1, opacity: 0 }, 0)
+              // tout ce qui se passe au coup de retour est décalé du temps
+              // de descente du précurseur
+              const tl = gsap.timeline({ delay: LEADER_TIME, onComplete: finish });
+
+              tl.set(flashEl, { autoAlpha: 1, opacity: 0 }, 0)
 
                 // flash plein écran : deux pics très rapides, puis il s'éteint
                 .to(flashEl, { opacity: peak, duration: 0.035, ease: "power2.out" }, 0)
@@ -666,27 +1340,11 @@ export default function Projects() {
                 .to(flashEl, { opacity: peak * 0.75, duration: 0.03, ease: "power2.out" }, 0.11)
                 .to(flashEl, { opacity: 0, duration: 0.6, ease: "power2.out" }, 0.14)
 
-                // le nuage s'allume avec l'éclair
-                .to(stormLit, { opacity: 1, duration: 0.04, ease: "none" }, 0)
-                .to(stormLit, { opacity: 0.2, duration: 0.06, ease: "none" }, 0.04)
-                .to(stormLit, { opacity: 0.8, duration: 0.03, ease: "none" }, 0.11)
-                .to(stormLit, { opacity: 0, duration: 0.7, ease: "power2.out" }, 0.14)
-
-                // l'éclair vacille comme un vrai : plein, presque éteint, plein…
-                .to(bolts, { opacity: 0.12, duration: 0.05, ease: "none" }, 0.05)
-                .call(reroll, [], 0.1)
-                .to(bolts, { opacity: 1, duration: 0.025, ease: "none" }, 0.1)
-                .to(bolts, { opacity: 0.35, duration: 0.05, ease: "none" }, 0.2)
-                .to(bolts, { opacity: 0.9, duration: 0.03, ease: "none" }, 0.27)
-                .to(bolts, { opacity: 0, duration: 0.3, ease: "power2.in" }, 0.32)
-
-                // impact : onde de choc et point incandescent
-                .to(
-                  ring,
-                  { attr: { r: narrow ? 90 : 130 }, opacity: 0, duration: 0.55, ease: "power2.out" },
-                  0
-                )
-                .to(hot, { attr: { r: 0 }, opacity: 0, duration: 0.4, ease: "power2.out" }, 0.05);
+                // la nébuleuse s'embrase avec les coups de l'éclair
+                .to(neb, { lit: 1, duration: 0.04, ease: "none" }, 0)
+                .to(neb, { lit: 0.35, duration: 0.06, ease: "none" }, 0.04)
+                .to(neb, { lit: 0.95, duration: 0.03, ease: "none" }, 0.16)
+                .to(neb, { lit: 0, duration: 1.1, ease: "power2.out" }, 0.2);
 
               // la carte encaisse : bord et halo à la couleur de l'éclair
               const el = cards[o.card];
@@ -740,16 +1398,22 @@ export default function Projects() {
                   );
               }
 
-              // l'écran le ressent
+              // l'écran le ressent au moment du coup de retour
               if (big) {
-                if (o.shake !== false) shake(narrow ? 2.5 : 5);
-                haptic();
+                gsap.delayedCall(LEADER_TIME, () => {
+                  if (o.shake !== false) shake(narrow ? 2.5 : 5);
+                  haptic();
+                });
               }
             };
 
             /* ---------- file d'attente des frappes ---------- */
             // Une seule frappe à la fois, avec une pause entre deux :
             // jamais plus de deux flashs par seconde.
+
+            const queue: number[] = [];
+            let busy = false;
+            let first = true;
 
             const run = (o: StrikeOpts) => {
               busy = true;
@@ -808,7 +1472,7 @@ export default function Projects() {
               },
             });
 
-            /* ---------- nuage d'orage : visible tant que la grille est à l'écran ---------- */
+            /* ---------- la nébuleuse : visible tant que la grille est à l'écran ---------- */
 
             const inView = { v: false };
             ScrollTrigger.create({
@@ -817,11 +1481,25 @@ export default function Projects() {
               end: "bottom 15%",
               onToggle: (self) => {
                 inView.v = self.isActive;
-                gsap.to(storm, {
-                  opacity: self.isActive ? 1 : 0,
-                  duration: 0.5,
-                  overwrite: true,
-                });
+                if (self.isActive) {
+                  startNeb();
+                  gsap.to(storm, { opacity: 1, duration: 0.5, overwrite: "auto" });
+                  // les étoiles s'allument une à une
+                  gsap.to(neb, {
+                    form: 1,
+                    duration: 1.6,
+                    ease: "power2.out",
+                    overwrite: "auto",
+                  });
+                } else {
+                  gsap.to(storm, {
+                    opacity: 0,
+                    duration: 0.5,
+                    overwrite: "auto",
+                    onComplete: stopNeb,
+                  });
+                  gsap.to(neb, { form: 0, duration: 0.5, overwrite: "auto" });
+                }
               },
             });
 
@@ -868,10 +1546,14 @@ export default function Projects() {
 
             cleanups.push(() => {
               strikeRef.current = null;
-              if (activeRender) gsap.ticker.remove(activeRender);
+              stopFx();
+              stopNeb();
+              bolts.length = 0;
+              dust.length = 0;
               gsap.killTweensOf(shakeEl);
+              gsap.killTweensOf(neb);
               gsap.set(shakeEl, { clearProps: "transform" });
-              gsap.set([svg, flashEl, storm], { autoAlpha: 0 });
+              gsap.set([flashEl, storm], { autoAlpha: 0 });
             });
           }
 
@@ -1154,15 +1836,17 @@ export default function Projects() {
         </div>
       </div>
 
-      {/* ---------------- Foudre : calques plein écran ---------------- */}
+      {/* ---------------- Foudre et poussière d'étoiles : calques plein écran ---------------- */}
 
-      {/* nuage d'orage fixe en haut de l'écran */}
+      {/* nébuleuse fixe en haut de l'écran, d'où partent les éclairs */}
       <div
         aria-hidden
-        className="proj-storm pointer-events-none fixed left-1/2 z-30 h-[120px] w-[min(92vw,520px)] -translate-x-1/2 opacity-0"
+        className="proj-storm pointer-events-none fixed left-1/2 z-30 h-[200px] w-[min(92vw,520px)] -translate-x-1/2 opacity-0"
       >
-        <div className="absolute inset-0" style={{ background: STORM_BG }} />
-        <div className="proj-storm-lit absolute inset-0 opacity-0" />
+        <canvas
+          className="proj-neb block h-full w-full"
+          style={{ WebkitMaskImage: NEB_MASK, maskImage: NEB_MASK }}
+        />
       </div>
 
       {/* flash qui illumine tout l'écran */}
@@ -1172,37 +1856,12 @@ export default function Projects() {
         style={{ visibility: "hidden", opacity: 0, willChange: "opacity" }}
       />
 
-      {/* l'éclair lui-même (halo, corps, cœur, branches, impact) */}
-      <svg
+      {/* l'éclair, ses étincelles et la poussière d'étoiles */}
+      <canvas
         aria-hidden
-        className="bolt-svg pointer-events-none fixed inset-0 z-[85] h-full w-full"
-        style={{ visibility: "hidden", mixBlendMode: "screen" }}
-      >
-        <g
-          className="bolt-main"
-          fill="none"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          style={{ opacity: 0 }}
-        >
-          <path className="bolt-halo" />
-          <path className="bolt-mid" />
-          <path className="bolt-core" />
-        </g>
-        <g
-          className="bolt-branch"
-          fill="none"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          style={{ opacity: 0 }}
-        >
-          <path className="bolt-bhalo" />
-          <path className="bolt-bmid" />
-          <path className="bolt-bcore" />
-        </g>
-        <circle className="bolt-ring" fill="none" r={6} style={{ opacity: 0 }} />
-        <circle className="bolt-hot" r={0} style={{ opacity: 0 }} />
-      </svg>
+        className="bolt-fx pointer-events-none fixed inset-0 z-[85] h-full w-full"
+        style={{ visibility: "hidden" }}
+      />
 
       {/* ---------------- Fiche détaillée (plein écran) ---------------- */}
       {mounted &&

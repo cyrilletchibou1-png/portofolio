@@ -63,7 +63,7 @@ const PROJECTS: Project[] = [
     year: "2026",
     role: "Développeur front-end",
     status: "En ligne",
-    image: "https://res.cloudinary.com/mbzmtyrg/image/upload/v1793779375/Capture_d_%C3%A9cran_du_2026-11-04_08-58-49_uw7cbe.png", // ex : "/projets/grand-commerces-web.png" ou "https://…"
+    image: "https://res.cloudinary.com/mbzmtyrg/image/upload/v1797614448/Capture_d_%C3%A9cran_du_2026-12-18_18-15-17_ftz7lg.png", // ex : "/projets/grand-commerces-web.png" ou "https://…"
     link: "https://grandcommerces.com", // ex : "https://mon-site.com"
     linkLabel: "Voir le site",
     links: [
@@ -131,16 +131,28 @@ const FLASH = 0.62;
 const HAPTICS = true;
 
 // Éclairs « d'ambiance » : une carte déjà affichée est de temps en temps
-// frappée à nouveau. Intervalle en secondes (min / max).
-const AMBIENT_MIN = 3.5;
-const AMBIENT_MAX = 7;
+// frappée à nouveau. Intervalle en secondes (min / max). Parfois, deux
+// éclairs se suivent de près, comme dans un vrai orage.
+const AMBIENT_MIN = 4;
+const AMBIENT_MAX = 8;
 
 // Quantité de poussière d'étoiles : 0 = aucune, 1 = normal, 1.6 = beaucoup.
 const STARDUST = 1;
 
-// Durée de la descente du précurseur (la lueur fine qui trace le chemin
-// avant le vrai coup de foudre), en secondes.
-const LEADER_TIME = 0.12;
+// Durée de base de la descente du précurseur (la lueur fine qui trace le
+// chemin avant le vrai coup de foudre), en secondes. Elle s'adapte à la
+// longueur de l'éclair : un éclair long descend un peu plus longtemps.
+const LEADER_TIME = 0.1;
+
+// Écart minimal (en secondes) entre le DÉBUT de deux éclairs. Ne descends pas
+// sous 1 : chaque éclair fait jusqu'à deux flashs plein écran, et il ne faut
+// pas dépasser trois flashs par seconde (confort et sécurité visuelle).
+const STRIKE_GAP = 1.1;
+
+// Le tonnerre arrive après l'éclair : un petit « crac » tout de suite, puis
+// un grondement (secousse + vibration) retardé selon la distance, comme dans
+// la réalité. false = tout arrive en même temps que l'éclair.
+const THUNDER = true;
 
 type RGB = [number, number, number];
 type BoltColor = { w: number; core: RGB; mid: RGB; glow: RGB };
@@ -365,6 +377,13 @@ function makeStreamers(narrow: boolean): Pt[][] {
   });
 }
 
+/* ---------- le déroulé d'un coup de foudre ---------- */
+
+// Un coup de retour : « at » = moment (s) après le premier coup, « amp » =
+// intensité, « k » = vitesse d'extinction, « screen » = part du flash plein
+// écran (0 = seul l'éclair brille, il n'éclaire pas tout l'écran).
+type Stroke = { at: number; amp: number; k: number; screen: number };
+
 type BoltState = {
   t: number;
   c: BoltColor;
@@ -373,17 +392,100 @@ type BoltState = {
   streamers: Pt[][];
   getEnd: () => Pt;
   narrow: boolean;
+  T: number; // durée du précurseur (s)
+  steps: Array<[number, number]>; // [fin du bond (s), progression atteinte]
+  strokes: Stroke[];
+  end: number; // l'éclair disparaît à ce moment (s)
+  peak: number; // intensité du flash plein écran
+  chargeEl: HTMLElement | null; // lueur de la carte frappée
+  haloEl: HTMLElement | null; // halo d'impact au-dessus de la carte
 };
 
-// Un éclair n'est pas un trait qui clignote : le précurseur descend par
-// petits bonds, puis le coup de retour éclaire tout le canal d'un coup,
-// suivi de coups secondaires de plus en plus faibles. [moment, intensité]
-const STROKES: Array<[number, number]> = [
-  [0, 1],
-  [0.07, 0.75],
-  [0.16, 0.9],
-  [0.28, 0.5],
-];
+// Un vrai éclair : un premier coup puissant, puis 1 à 3 coups plus faibles
+// qui repassent dans le même canal à 40–110 ms d'intervalle (le scintillement).
+// Seuls deux coups au maximum éclairent tout l'écran.
+function makeStrokes(big: boolean): Stroke[] {
+  const out: Stroke[] = [{ at: 0, amp: 1, k: rnd(22, 28), screen: 1 }];
+  const extra = big
+    ? Math.random() < 0.8
+      ? Math.random() < 0.5
+        ? 3
+        : 2
+      : 1
+    : Math.random() < 0.5
+    ? 1
+    : 0;
+  let at = 0;
+  for (let i = 0; i < extra; i++) {
+    at += rnd(0.045, 0.11);
+    out.push({
+      at,
+      amp: rnd(0.45, 0.95),
+      k: rnd(20, 30),
+      screen: i === 1 ? 0.45 : 0,
+    });
+  }
+  return out;
+}
+
+// Le précurseur ne descend pas à vitesse constante : il avance par bonds
+// brusques, de longueurs et de durées irrégulières, avec des pauses.
+function makeLeaderSteps(T: number): Array<[number, number]> {
+  const n = 10 + Math.floor(Math.random() * 7);
+  const w = Array.from({ length: n }, () => rnd(0.6, 1.4));
+  const p = Array.from({ length: n }, () => rnd(0.5, 1.5));
+  const wSum = w.reduce((a, b) => a + b, 0);
+  const pSum = p.reduce((a, b) => a + b, 0);
+  let tt = 0;
+  let pp = 0;
+  return w.map((wi, i) => {
+    tt += (wi / wSum) * T;
+    pp += p[i] / pSum;
+    return [tt, Math.min(1, pp)] as [number, number];
+  });
+}
+
+// progression du précurseur (0..1) à l'instant t
+function leadAt(s: BoltState, t: number) {
+  let t0 = 0;
+  let p0 = 0;
+  for (const [t1, p1] of s.steps) {
+    if (t < t1) {
+      const f = (t - t0) / (t1 - t0);
+      return p0 + (p1 - p0) * sstep(0, 0.3, f); // le bond, puis la pause
+    }
+    t0 = t1;
+    p0 = p1;
+  }
+  return 1;
+}
+
+// Luminosité du canal à la hauteur u (0 = nuée, 1 = impact), d secondes après
+// le premier coup. Le coup de retour REMONTE du sol vers la nuée (en ~50 ms) :
+// le bas du canal s'allume avant le haut. Les branches s'éteignent plus vite
+// que le canal principal, qui garde un courant persistant.
+function brightAt(s: BoltState, u: number, d: number, branch: boolean) {
+  if (d < 0) return 0;
+  let b = (branch ? 0.1 : 0.2) * Math.exp(-d * (branch ? 3.8 : 2.4));
+  for (const st of s.strokes) {
+    const dd = d - st.at - (1 - u) * 0.05;
+    if (dd >= 0) b += st.amp * Math.exp(-dd * st.k * (branch ? 1.5 : 1));
+  }
+  return b;
+}
+
+// Éclairage de l'écran : pics courts et nets sur les coups qui éclairent tout
+// l'écran, avec une petite traîne (le courant persistant).
+function flashLevel(s: BoltState, d: number) {
+  if (d < 0) return 0;
+  let L = 0.14 * Math.exp(-d * 3.2);
+  for (const st of s.strokes) {
+    if (st.screen > 0 && d >= st.at) {
+      L += st.screen * Math.exp(-(d - st.at) * 15);
+    }
+  }
+  return Math.min(1, L);
+}
 
 type Dust = {
   x: number;
@@ -627,11 +729,11 @@ export default function Projects() {
              3. LA FOUDRE ET LA POUSSIÈRE D'ÉTOILES
              Une nébuleuse d'étoiles scintillantes reste fixe en haut de
              l'écran. Quand une carte arrive, un précurseur descend par
-             bonds, puis un coup de foudre ramifié l'illumine d'un coup,
-             avec ses coups secondaires. À l'impact : décharges
-             ascendantes, onde de choc, et une gerbe de poussière d'étoiles
-             qui scintille, retombe et flotte longtemps. L'écran s'illumine,
-             tremble, le téléphone vibre.
+             bonds irréguliers, puis le coup de retour embrase le canal du
+             sol vers la nuée, suivi de coups plus faibles. Toute la
+             lumière (éclair, flash de l'écran, nébuleuse, carte) suit la
+             même horloge. Le tonnerre arrive après : un « crac », puis un
+             grondement retardé selon la distance.
              ====================================================== */
 
           const grid = q(".proj-grid")[0] as HTMLElement | undefined;
@@ -903,7 +1005,9 @@ export default function Projects() {
               fctx.stroke();
             };
 
-            // quatre couches : halo large, lueur, corps coloré, cœur blanc brûlant
+            // Couches de lumière : halo atmosphérique, halo, lueur, corps coloré,
+            // cœur brûlant. En se refroidissant, le canal passe du blanc brûlant
+            // à la couleur de l'éclair, puis à une braise sombre.
             const layers = (
               pts: Pt[],
               from: number,
@@ -912,10 +1016,15 @@ export default function Projects() {
               c: BoltColor,
               b: number
             ) => {
+              if (b <= 0.004) return;
+              const hotK = clamp01(b * 1.1);
+              const midC = lerpRGB(c.glow, c.mid, hotK);
+              const coreC = lerpRGB(c.mid, c.core, Math.min(1, hotK * 1.3));
+              if (b > 0.45) strokePoly(pts, from, to, w * 16, c.glow, 0.035 * b);
               strokePoly(pts, from, to, w * 7, c.glow, 0.1 * b);
-              strokePoly(pts, from, to, w * 3.4, c.mid, 0.22 * b);
-              strokePoly(pts, from, to, w * 1.7, c.mid, 0.78 * b);
-              strokePoly(pts, from, to, w * 0.8, c.core, 1.05 * b);
+              strokePoly(pts, from, to, w * 3.4, midC, 0.22 * b);
+              strokePoly(pts, from, to, w * 1.7, midC, 0.78 * b);
+              strokePoly(pts, from, to, w * 0.8, coreC, 1.05 * b);
             };
 
             const drawBolt = (s: BoltState) => {
@@ -930,27 +1039,13 @@ export default function Projects() {
                 y: s.A.y + (uy * p.u + ux * p.v) * L,
               });
 
-              const T = LEADER_TIME;
+              const T = s.T;
               const tt = s.t;
+              const d = tt - T; // temps depuis le premier coup (négatif pendant le précurseur)
               const c = s.c;
               const baseW = s.narrow ? 1.6 : 2.2;
-
-              // luminosité et avancée du précurseur
-              let b: number;
-              let lead: number;
-              if (tt < T) {
-                // le précurseur descend par bonds successifs
-                const fs = (tt / T) * 14;
-                lead = (Math.floor(fs) + sstep(0, 0.35, fs - Math.floor(fs))) / 14;
-                b = 0.3;
-              } else {
-                lead = 1;
-                const d = tt - T;
-                b = 0.2 * Math.exp(-d * 2.4); // rémanence du canal
-                for (const [at, amp] of STROKES) {
-                  if (d >= at) b += amp * Math.exp(-(d - at) * 24);
-                }
-              }
+              const inLeader = tt < T;
+              const lead = inLeader ? leadAt(s, tt) : 1;
 
               fctx.lineCap = "round";
               fctx.lineJoin = "round";
@@ -960,30 +1055,53 @@ export default function Projects() {
                 const frac =
                   ch.depth === 0 ? lead : clamp01((lead - ch.start) / 0.22);
                 if (frac <= 0) continue;
-                const bb = b * ch.bright;
-                if (bb < 0.01) continue;
+                const branch = ch.depth > 0;
                 const n = Math.max(2, Math.floor(ch.pts.length * frac));
-                const mp = ch.pts.slice(0, n).map(map);
+
+                // le plasma chaud tremble légèrement (air qui vibre)
+                const wob = inLeader ? 0 : 0.9 * Math.exp(-d * 3);
+                const mp = ch.pts.slice(0, n).map((p, i) => {
+                  const q0 = map(p);
+                  return wob > 0.03
+                    ? {
+                        x: q0.x + Math.sin(i * 1.7 + tt * 60) * wob,
+                        y: q0.y + Math.cos(i * 2.3 + tt * 47) * wob,
+                      }
+                    : q0;
+                });
                 const last = mp.length - 1;
 
-                if (ch.depth === 0) {
+                if (!branch) {
                   head = mp[last];
-                  // le canal s'affine en descendant
+                  // le canal s'affine en descendant ; chaque tronçon a sa
+                  // propre luminosité (le coup de retour monte du sol)
                   const chunks = 5;
                   for (let k = 0; k < chunks; k++) {
                     const from = Math.floor((last * k) / chunks);
                     const to = Math.min(last, Math.floor((last * (k + 1)) / chunks) + 1);
-                    layers(mp, from, to, baseW * (1 - 0.07 * k), c, bb);
+                    const uMid =
+                      ch.pts[Math.min(ch.pts.length - 1, Math.floor((from + to) / 2))].u;
+                    const b = inLeader ? 0.3 : brightAt(s, uMid, d, false);
+                    layers(mp, from, to, baseW * (1 - 0.07 * k), c, b);
                   }
                 } else {
-                  layers(mp, 0, last, baseW * ch.w, c, bb);
+                  const b =
+                    (inLeader ? 0.22 : brightAt(s, ch.start, d, true)) * ch.bright;
+                  layers(mp, 0, last, baseW * ch.w, c, b);
                 }
               }
 
               // pointe lumineuse du précurseur
-              if (tt < T && head) {
+              if (inLeader && head) {
                 const sz = s.narrow ? 34 : 46;
                 spr(glowSprite(c.core), head.x, head.y, sz, sz, 0.85);
+              }
+
+              // lumière diffusée par l'atmosphère, à la base de la nuée
+              if (!inLeader) {
+                const bTop = brightAt(s, 0, d, false);
+                const sz = s.narrow ? 140 : 200;
+                spr(glowSprite(c.glow), s.A.x, s.A.y, sz, sz, Math.min(1, bTop * 0.5));
               }
 
               // décharges ascendantes (juste avant et après l'impact)
@@ -997,11 +1115,11 @@ export default function Projects() {
               }
 
               // impact : point incandescent et onde de choc écrasée sur la surface
-              if (tt >= T) {
-                const d = tt - T;
-                const gsz = (s.narrow ? 90 : 130) * (0.6 + 0.4 * Math.min(b, 1.2));
-                spr(glowSprite(c.mid), B.x, B.y, gsz, gsz, Math.min(1, b * 0.9));
-                spr(glowSprite(c.core), B.x, B.y, gsz * 0.35, gsz * 0.35, Math.min(1, b));
+              if (!inLeader) {
+                const bImp = brightAt(s, 1, d, false);
+                const gsz = (s.narrow ? 90 : 130) * (0.6 + 0.4 * Math.min(bImp, 1.2));
+                spr(glowSprite(c.mid), B.x, B.y, gsz, gsz, Math.min(1, bImp * 0.9));
+                spr(glowSprite(c.core), B.x, B.y, gsz * 0.35, gsz * 0.35, Math.min(1, bImp));
 
                 if (d < 0.55) {
                   const k = d / 0.55;
@@ -1070,7 +1188,7 @@ export default function Projects() {
                   g: 30,
                   drag: 0.8,
                   life: rnd(1.2, 2.6),
-                  delay: Math.max(0, p.u) * LEADER_TIME + rnd(0, 0.06),
+                  delay: Math.max(0, p.u) * s.T + rnd(0, 0.06),
                   size: star ? rnd(10, 22) : rnd(6, 14),
                   kind: star ? 1 : 0,
                   rgb: pickDustColor(c),
@@ -1090,7 +1208,7 @@ export default function Projects() {
                   g: -2,
                   drag: 0.5,
                   life: rnd(2, 3.4),
-                  delay: p.u * LEADER_TIME + rnd(0.05, 0.2),
+                  delay: p.u * s.T + rnd(0.05, 0.2),
                   size: rnd(10, 22),
                   kind: 0,
                   rgb: pickDustColor(c),
@@ -1110,7 +1228,7 @@ export default function Projects() {
                   g: 160,
                   drag: 1.4,
                   life: rnd(1, 2.6),
-                  delay: LEADER_TIME,
+                  delay: s.T,
                   size: star ? rnd(10, 22) : rnd(6, 14),
                   kind: star ? 1 : 0,
                   rgb: pickDustColor(c),
@@ -1129,7 +1247,7 @@ export default function Projects() {
                   g: -6,
                   drag: 0.9,
                   life: rnd(2, 3.4),
-                  delay: LEADER_TIME + rnd(0, 0.15),
+                  delay: s.T + rnd(0, 0.15),
                   size: rnd(8, 16),
                   kind: Math.random() < 0.6 ? 1 : 0,
                   rgb: pickDustColor(c),
@@ -1179,12 +1297,43 @@ export default function Projects() {
               fctx.clearRect(0, 0, vw, vh);
               fctx.globalCompositeOperation = "lighter";
 
+              let chan = 0;
               for (const s of bolts) {
                 s.t += dt;
                 drawBolt(s);
+
+                // Une seule horloge pour toute la lumière : le flash de
+                // l'écran, la nébuleuse et la carte suivent exactement les
+                // coups de l'éclair.
+                const d = s.t - s.T;
+                const level = d < 0 ? 0.03 : flashLevel(s, d);
+                const glow = d < 0 ? 0.32 : Math.min(1, brightAt(s, 0.5, d, false));
+                chan = Math.max(chan, glow);
+                flashEl.style.opacity = String(Math.min(1, s.peak * level));
+                if (s.chargeEl) {
+                  s.chargeEl.style.opacity = d < 0 ? "0" : String(Math.min(1, glow * 1.1));
+                }
+                if (s.haloEl) {
+                  s.haloEl.style.opacity =
+                    d < 0 ? "0" : String(Math.min(1, level + glow * 0.25));
+                }
               }
+
+              // éclairs terminés : tout s'éteint proprement
               for (let i = bolts.length - 1; i >= 0; i--) {
-                if (bolts[i].t > 1.15) bolts.splice(i, 1);
+                if (bolts[i].t > bolts[i].end) {
+                  const s = bolts[i];
+                  if (s.chargeEl) s.chargeEl.style.opacity = "0";
+                  if (s.haloEl) s.haloEl.style.opacity = "0";
+                  bolts.splice(i, 1);
+                }
+              }
+              if (bolts.length) {
+                neb.lit = chan;
+              } else {
+                neb.lit = 0;
+                flashEl.style.opacity = "0";
+                flashEl.style.visibility = "hidden";
               }
 
               drawDust(dt);
@@ -1227,6 +1376,7 @@ export default function Projects() {
               }
             });
 
+            // le « crac » : une petite secousse sèche
             const shake = (amp: number) => {
               gsap.killTweensOf(shakeEl);
               gsap
@@ -1243,15 +1393,42 @@ export default function Projects() {
                 .to(shakeEl, { x: 0, y: 0, duration: 0.09, ease: "power2.out" });
             };
 
-            const haptic = () => {
+            // le grondement du tonnerre : oscillations lentes qui s'amortissent
+            const rumble = (amp: number) => {
+              gsap.killTweensOf(shakeEl);
+              const tl = gsap.timeline({
+                defaults: { ease: "sine.inOut" },
+                onComplete: () => {
+                  gsap.set(shakeEl, { clearProps: "transform" });
+                },
+              });
+              let a = amp;
+              for (let i = 0; i < 9; i++) {
+                tl.to(shakeEl, {
+                  x: (i % 2 ? -1 : 1) * a,
+                  y: (i % 2 ? 1 : -1) * a * 0.45,
+                  duration: 0.06,
+                });
+                a *= 0.72;
+              }
+              tl.to(shakeEl, { x: 0, y: 0, duration: 0.08 });
+            };
+
+            // vibration : un coup sec, une pause (le temps que le son arrive),
+            // puis un grondement
+            const haptic = (thunderMs: number | null) => {
               if (!HAPTICS) return;
               const nav = navigator as Navigator & {
                 userActivation?: { hasBeenActive: boolean };
               };
               if (typeof nav.vibrate !== "function") return;
               if (nav.userActivation && !nav.userActivation.hasBeenActive) return;
+              const pattern =
+                thunderMs === null
+                  ? [16, 28, 34]
+                  : [12, Math.max(40, Math.round(thunderMs) - 12), 30, 24, 46, 24, 70];
               try {
-                nav.vibrate([16, 28, 34]);
+                nav.vibrate(pattern);
               } catch {
                 /* vibration refusée : on ignore */
               }
@@ -1261,6 +1438,7 @@ export default function Projects() {
 
             const strike = (o: StrikeOpts) => {
               const W = window.innerWidth;
+              const H = window.innerHeight;
               const narrow = W < 768;
               const big = !!o.big;
               const c = o.color ?? pickBolt();
@@ -1288,65 +1466,14 @@ export default function Projects() {
                 return;
               }
 
-              // l'éclair et sa poussière d'étoiles
-              const state: BoltState = {
-                t: 0,
-                c,
-                A,
-                chans: buildBolt(L0, narrow),
-                streamers: makeStreamers(narrow),
-                getEnd,
-                narrow,
-              };
-              bolts.push(state);
-              spawnStardust(state, big);
-              ensureFx();
+              // un éclair long descend un peu plus longtemps qu'un éclair court
+              const lenK = clamp01(L0 / (H * 0.9));
+              const T = LEADER_TIME * (0.6 + 0.8 * lenK);
+              const strokes = makeStrokes(big);
+              const lastAt = strokes[strokes.length - 1].at;
+              const peak = (o.flash ?? (big ? FLASH : 0.16)) * (narrow ? 0.9 : 1);
 
-              // la nébuleuse s'allume avant même le coup (précurseur)
-              neb.tint = [c.mid[0], c.mid[1], c.mid[2]];
-              gsap.to(neb, {
-                lit: Math.max(neb.lit, 0.5),
-                duration: LEADER_TIME * 0.8,
-                ease: "none",
-                overwrite: "auto",
-              });
-
-              // lumière : plein écran, centrée sur l'impact
-              flashEl.style.background = `radial-gradient(circle at ${B0.x}px ${B0.y}px, ${css(
-                c.core,
-                0.95
-              )} 0%, ${css(c.mid, 0.6)} 26%, ${css(c.mid, 0.24)} 58%, ${css(
-                c.glow,
-                0.1
-              )} 100%)`;
-
-              const peak =
-                (o.flash ?? (big ? FLASH : 0.16)) * (narrow ? 0.9 : 1);
-
-              const finish = () => {
-                gsap.set(flashEl, { autoAlpha: 0 });
-                o.onDone?.();
-              };
-
-              // tout ce qui se passe au coup de retour est décalé du temps
-              // de descente du précurseur
-              const tl = gsap.timeline({ delay: LEADER_TIME, onComplete: finish });
-
-              tl.set(flashEl, { autoAlpha: 1, opacity: 0 }, 0)
-
-                // flash plein écran : deux pics très rapides, puis il s'éteint
-                .to(flashEl, { opacity: peak, duration: 0.035, ease: "power2.out" }, 0)
-                .to(flashEl, { opacity: peak * 0.22, duration: 0.06, ease: "none" }, 0.035)
-                .to(flashEl, { opacity: peak * 0.75, duration: 0.03, ease: "power2.out" }, 0.11)
-                .to(flashEl, { opacity: 0, duration: 0.6, ease: "power2.out" }, 0.14)
-
-                // la nébuleuse s'embrase avec les coups de l'éclair
-                .to(neb, { lit: 1, duration: 0.04, ease: "none" }, 0)
-                .to(neb, { lit: 0.35, duration: 0.06, ease: "none" }, 0.04)
-                .to(neb, { lit: 0.95, duration: 0.03, ease: "none" }, 0.16)
-                .to(neb, { lit: 0, duration: 1.1, ease: "power2.out" }, 0.2);
-
-              // la carte encaisse : bord et halo à la couleur de l'éclair
+              // la carte frappée : couleurs de l'éclair
               const el = cards[o.card];
               const fl = flashes[o.card];
               const ch = charges[o.card];
@@ -1364,52 +1491,101 @@ export default function Projects() {
                 0.7
               )}, transparent 70%)`;
 
-              tl.fromTo(ch, { opacity: 1 }, { opacity: 0, duration: 1.1, ease: "power2.out" }, 0.04)
-                .fromTo(fl, { opacity: 1 }, { opacity: 0, duration: 0.45, ease: "power2.out" }, 0.03)
-                .set(el, { transition: "none" }, 0)
-                .fromTo(
-                  el,
-                  { borderColor: css(c.mid, 1) },
-                  {
-                    borderColor: "rgba(239,68,68,0.3)",
-                    duration: 0.9,
-                    ease: "power2.out",
-                    clearProps: "borderColor,transition",
-                  },
-                  0.04
-                );
+              // l'éclair et sa poussière d'étoiles
+              const state: BoltState = {
+                t: 0,
+                c,
+                A,
+                chans: buildBolt(L0, narrow),
+                streamers: makeStreamers(narrow),
+                getEnd,
+                narrow,
+                T,
+                steps: makeLeaderSteps(T),
+                strokes,
+                end: T + lastAt + 0.6,
+                peak,
+                chargeEl: ch,
+                haloEl: fl,
+              };
+              bolts.push(state);
+              spawnStardust(state, big);
+              ensureFx();
+
+              neb.tint = [c.mid[0], c.mid[1], c.mid[2]];
+
+              // lumière plein écran, centrée sur l'impact (son intensité
+              // est ensuite pilotée image par image par l'horloge de l'éclair)
+              flashEl.style.background = `radial-gradient(circle at ${B0.x}px ${B0.y}px, ${css(
+                c.core,
+                0.95
+              )} 0%, ${css(c.mid, 0.6)} 26%, ${css(c.mid, 0.24)} 58%, ${css(
+                c.glow,
+                0.1
+              )} 100%)`;
+              flashEl.style.visibility = "visible";
+              flashEl.style.opacity = "0";
+
+              // tout ce qui concerne la carte démarre au premier coup
+              const tl = gsap.timeline({
+                delay: T,
+                onComplete: () => o.onDone?.(),
+              });
+
+              tl.set(el, { transition: "none" }, 0).fromTo(
+                el,
+                { borderColor: css(c.mid, 1) },
+                {
+                  borderColor: "rgba(239,68,68,0.3)",
+                  duration: 0.9,
+                  ease: "power2.out",
+                  clearProps: "borderColor,transition",
+                },
+                0.02
+              );
 
               // première frappe : la carte apparaît sous l'impact
               if (o.reveal) {
-                tl.fromTo(el, { opacity: 0 }, { opacity: 1, duration: 0.04, ease: "none" }, 0.05)
-                  .to(el, { opacity: 0.3, duration: 0.04, ease: "none" }, 0.09)
-                  .to(el, { opacity: 1, duration: 0.04, ease: "none" }, 0.13)
+                tl.set(el, { opacity: 1 }, 0.02)
                   .fromTo(
                     el,
                     { "--reveal": "0%" },
                     { "--reveal": "114%", duration: 0.75, ease: "power2.out" },
-                    0.06
+                    0.04
                   )
                   .fromTo(
                     el,
                     { y: 28, scale: 0.97 },
                     { y: 0, scale: 1, duration: 0.8, ease: "power3.out" },
-                    0.06
+                    0.04
                   );
               }
 
-              // l'écran le ressent au moment du coup de retour
+              // L'écran le ressent. La lumière va plus vite que le son :
+              // « crac » au moment du coup, grondement un peu après
+              // (d'autant plus tard que l'éclair est loin).
               if (big) {
-                gsap.delayedCall(LEADER_TIME, () => {
-                  if (o.shake !== false) shake(narrow ? 2.5 : 5);
-                  haptic();
+                const withShake = o.shake !== false;
+                const thunderS = THUNDER ? 0.14 + 0.26 * lenK : 0;
+
+                gsap.delayedCall(T, () => {
+                  if (withShake) {
+                    shake(THUNDER ? (narrow ? 1.2 : 2) : narrow ? 2.5 : 5);
+                  }
+                  haptic(withShake && THUNDER ? thunderS * 1000 : null);
                 });
+
+                if (withShake && THUNDER) {
+                  gsap.delayedCall(T + thunderS, () =>
+                    rumble((narrow ? 2.5 : 5) * (0.6 + 0.4 * lenK))
+                  );
+                }
               }
             };
 
             /* ---------- file d'attente des frappes ---------- */
-            // Une seule frappe à la fois, avec une pause entre deux :
-            // jamais plus de deux flashs par seconde.
+            // Une seule frappe à la fois. L'écart est compté entre les DÉBUTS
+            // de deux éclairs : jamais plus de trois flashs par seconde.
 
             const queue: number[] = [];
             let busy = false;
@@ -1417,11 +1593,18 @@ export default function Projects() {
 
             const run = (o: StrikeOpts) => {
               busy = true;
+              const startedAt = performance.now();
               strike({
                 ...o,
                 onDone: () => {
-                  busy = false;
-                  gsap.delayedCall(0.6, pump);
+                  const wait = Math.max(
+                    0.25,
+                    STRIKE_GAP - (performance.now() - startedAt) / 1000
+                  );
+                  gsap.delayedCall(wait, () => {
+                    busy = false;
+                    pump();
+                  });
                 },
               });
             };
@@ -1504,9 +1687,13 @@ export default function Projects() {
             });
 
             /* ---------- éclairs d'ambiance ---------- */
+            // Rythme irrégulier, comme un vrai orage : en général quelques
+            // secondes d'écart, mais parfois deux éclairs rapprochés.
 
             const ambient = () => {
-              gsap.delayedCall(rnd(AMBIENT_MIN, AMBIENT_MAX), () => {
+              const wait =
+                Math.random() < 0.25 ? rnd(1.4, 2.4) : rnd(AMBIENT_MIN, AMBIENT_MAX);
+              gsap.delayedCall(wait, () => {
                 if (
                   inView.v &&
                   !busy &&
@@ -1553,7 +1740,11 @@ export default function Projects() {
               gsap.killTweensOf(shakeEl);
               gsap.killTweensOf(neb);
               gsap.set(shakeEl, { clearProps: "transform" });
-              gsap.set([flashEl, storm], { autoAlpha: 0 });
+              flashEl.style.opacity = "0";
+              flashEl.style.visibility = "hidden";
+              gsap.set(storm, { autoAlpha: 0 });
+              charges.forEach((e) => (e.style.opacity = "0"));
+              flashes.forEach((e) => (e.style.opacity = "0"));
             });
           }
 

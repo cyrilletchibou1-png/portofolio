@@ -269,7 +269,7 @@ export default function Navbar() {
           </ul>
 
           <a
-            href="/cv.pdf"
+            href="/CV_Cyrille_Tresor.pdf"
             download
             className="hidden rounded border border-red-500 px-4 py-1.5 text-sm text-red-500 transition hover:bg-red-500 hover:text-black md:block"
           >
@@ -384,7 +384,7 @@ export default function Navbar() {
 
           <div className="mt-auto pt-10">
             <a
-              href="/cv.pdf"
+              href="/CV_Cyrille_Tresor.pdf"
               download
               className="menu-fade block rounded border border-red-500 px-4 py-3 text-center font-mono text-sm text-red-500 transition-colors active:bg-red-500 active:text-black"
             >

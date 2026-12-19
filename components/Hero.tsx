@@ -46,16 +46,47 @@ const SOCIALS = [
 const GL_MAX_DPR = 2;
 const GL_TEX_MAX = 1400; // taille max (px) de la texture envoyee au GPU
 
-const GL_INTRO_DELAY = 0.8; // secondes avant le premier scan
-const GL_INTRO_TIME = 2.4; // duree du premier scan (haut -> bas)
-const GL_LOOP_WAIT = 3.0; // pause apres le premier scan
-const GL_LOOP_PERIOD = 6.0; // un nouveau scan toutes les X secondes
-const GL_LOOP_SWEEP = 2.2; // duree de chaque nouveau scan
+const GL_INTRO_DELAY = 0.6; // secondes avant le premier scan
+const GL_INTRO_TIME = 3.2; // duree du premier scan (haut -> bas)
+const GL_LOOP_WAIT = 2.0; // pause apres le premier scan
+const GL_LOOP_PERIOD = 5.5; // un nouveau passage toutes les X secondes
+const GL_LOOP_SWEEP = 3.4; // duree de chaque nouveau passage
 
 // Cadre de la cible verrouillee : [x, y, largeur, hauteur]
 // en fraction de la photo (0 a 1, y = 0 en bas). Ajuste-le pour
 // qu'il tombe sur ton visage.
 const GL_TARGET: [number, number, number, number] = [0.5, 0.66, 0.44, 0.34];
+
+// Version sans WebGL : la photo se fond quand meme dans le decor.
+const FADE_MASK =
+  "radial-gradient(ellipse 78% 80% at 50% 42%, #000 52%, transparent 100%)";
+
+/* ============================================================
+   OUTILS
+   ============================================================ */
+
+const clamp01 = (v: number) => Math.min(Math.max(v, 0), 1);
+
+type Spring = { v: number; vel: number };
+
+// ressort amorti : la vitesse reste continue, meme quand la cible saute
+// (bien plus doux qu'une simple interpolation exponentielle)
+function spring(s: Spring, target: number, smoothTime: number, dt: number) {
+  const omega = 2 / smoothTime;
+  const x = omega * dt;
+  const e = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+  const change = s.v - target;
+  const temp = (s.vel + omega * change) * dt;
+  s.vel = (s.vel - omega * temp) * e;
+  s.v = target + (change + temp) * e;
+  return s.v;
+}
+
+// courbes d'acceleration : depart et arrivee tout en douceur
+const smoother = (k: number) => k * k * k * (k * (k * 6 - 15) + 10);
+const sineInOut = (k: number) => 0.5 - 0.5 * Math.cos(Math.PI * k);
+// la ligne de scan apparait et disparait en fondu aux deux bouts de sa course
+const edgeIn = (k: number) => Math.min(1, Math.min(k, 1 - k) * 10);
 
 /* ============================================================
    SHADERS (ASCII uniquement : WebGL est strict sur les caracteres)
@@ -83,7 +114,7 @@ uniform float u_time;
 uniform vec2 u_mouse;
 uniform float u_hover;
 uniform float u_line;    // position de la ligne de scan (0 = bas, 1 = haut)
-uniform float u_lineOn;  // 1 si la ligne est visible
+uniform float u_lineOn;  // intensite de la ligne (0 a 1, en fondu)
 uniform float u_done;    // 1 quand le premier scan est termine
 uniform float u_lock;    // apparition de la cible verrouillee
 uniform vec4 u_target;   // x, y, largeur, hauteur (0..1)
@@ -137,29 +168,50 @@ float bracket(vec2 q, float arm, float t) {
   return max(h, v);
 }
 
+float sdRoundBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
 void main() {
   vec2 uv = gl_FragCoord.xy / u_res;
   vec2 css = u_res / u_dpr;               // taille du cadre en px CSS
   vec2 p = gl_FragCoord.xy / u_dpr;       // pixel courant en px CSS
 
-  // curseur (en px CSS)
+  /* ---------- incrustation : les bords se fondent dans le decor ---------- */
+
+  float fw = min(css.x, css.y) * 0.16;    // largeur du fondu
+  vec2 hb = css * 0.5;
+  float sd = sdRoundBox(p - hb, hb - vec2(fw * 0.2), fw * 0.9);
+  float edgeFade = smoothstep(0.0, 1.0, clamp(-sd / fw, 0.0, 1.0));
+  float bottomFade = smoothstep(0.0, 0.45, uv.y);   // le bas se perd dans le fond
+  float feather = edgeFade * bottomFade;
+
+  /* ---------- curseur ---------- */
+
   vec2 m = u_mouse * css;
   vec2 dm = p - m;
   float rm = length(dm);
 
-  // loupe legere + decalage "glitch" au passage de la ligne
+  /* ---------- mouvement : respiration lente, parallaxe douce, loupe ---------- */
+
+  vec2 s = (uv - 0.5) * (1.0 - 0.012 * (0.5 + 0.5 * sin(u_time * 0.45))) + 0.5;
+  s -= (u_mouse - 0.5) * 0.012 * u_hover;
+
   float dy = uv.y - u_line;
-  vec2 s = uv;
   float fall = exp(-(rm * rm) / 4900.0) * u_hover;
-  s -= (uv - u_mouse) * fall * 0.06;
-  s.x += sin(uv.y * 60.0 + u_time * 30.0) * 0.003 * exp(-dy * dy * 1600.0) * u_lineOn;
+  s -= (uv - u_mouse) * fall * 0.05;
+
+  // ondulation douce de l'image au passage de la ligne
+  s.x += sin(uv.y * 18.0 + u_time * 5.0) * 0.0012 * exp(-dy * dy * 90.0) * u_lineOn;
 
   vec3 raw = texture2D(u_tex, cover(s)).rgb;
   float lum = dot(raw, vec3(0.299, 0.587, 0.114));
 
-  // zone deja scannee (au-dessus de la ligne) et traine lumineuse
-  float mask = max(u_done, smoothstep(0.0, 0.012, dy));
-  float trail = dy > 0.0 ? exp(-dy * 9.0) : 0.0;
+  /* ---------- zone scannee : transition large et douce ---------- */
+
+  float mask = max(u_done, smoothstep(-0.05, 0.09, dy));
+  float trail = dy > 0.0 ? exp(-dy * 5.0) : 0.0;
   trail *= u_lineOn * u_done;
 
   // vue fil de fer verte
@@ -167,40 +219,39 @@ void main() {
   if (mask < 0.999 || trail > 0.01) {
     ed = smoothstep(0.25, 1.1, sobel(s, 1.6 / u_res));
   }
-  vec3 wire = GREEN * (ed * 1.1 + lum * 0.20) + vec3(0.0, 0.015, 0.008);
+  vec3 wire = GREEN * (ed * 1.1 + lum * 0.14) + vec3(0.0, 0.015, 0.008);
 
-  // vue scannee : photo en couleurs, legerement verdie, avec lignes fines
-  vec3 scanned = raw * vec3(0.90, 1.03, 0.93);
-  scanned *= 0.95 + 0.05 * sin(p.y * 2.1);
+  // vue scannee : la photo, a peine chauffee vers le rouge du site
+  vec3 scanned = mix(raw, raw * vec3(1.08, 0.92, 0.94), 0.5);
+  scanned *= 0.97 + 0.03 * sin(p.y * 2.1);
 
-  vec3 col = mix(wire, scanned, mask);
-  col += wire * trail * 0.9;
+  vec3 base = mix(wire, scanned, mask) + wire * trail * 0.8;
+  base += (hash12(gl_FragCoord.xy + floor(u_time * 24.0)) - 0.5) * 0.02;
 
-  // ligne de scan
-  float core = exp(-(dy * dy) * 160000.0);
-  float glow = dy > 0.0 ? exp(-dy * 14.0) * 0.30 : exp(dy * 40.0) * 0.18;
-  col += GREEN * (core * 1.3 + glow) * u_lineOn;
-  col += vec3(0.6, 1.0, 0.7) * core * 0.4 * u_lineOn;
+  /* ---------- transparence : la photo laisse voir le fond ---------- */
 
-  /* ---------- reperes verts ---------- */
+  // les zones sombres sont plus transparentes, les contours restent visibles
+  float aPhoto = mix(0.62, 1.0, smoothstep(0.02, 0.40, lum));
+  float aWire = clamp(0.10 + ed * 0.95, 0.0, 1.0);
+  float a = mix(aWire, aPhoto, mask);
+  a = max(a, trail * ed * 0.7);
+  a *= feather;
+
+  /* ---------- ligne de scan (large et douce) ---------- */
+
+  float core = exp(-(dy * dy) * 40000.0);
+  float glow = dy > 0.0 ? exp(-dy * 9.0) * 0.28 : exp(dy * 26.0) * 0.20;
+  vec3 lineC = GREEN * (core * 1.2 + glow) + vec3(0.6, 1.0, 0.7) * core * 0.35;
+  float lineA = clamp(lineC.g, 0.0, 1.0) * u_lineOn * edgeFade;
+
+  /* ---------- reperes verts (ils se fondent avec la photo) ---------- */
 
   float hud = 0.0;
 
   // grille (plus visible tant que la zone n'est pas scannee)
   vec2 gp = abs(fract(p / 32.0 - 0.5) - 0.5) * 32.0;
   float grid = 1.0 - smoothstep(0.0, 1.0, min(gp.x, gp.y));
-  hud += grid * mix(0.10, 0.035, mask);
-
-  // regles graduees : bord gauche et bord haut
-  float lenY = mod(floor(p.y / 12.0), 5.0) < 0.5 ? 14.0 : 7.0;
-  float tickL = step(fract(p.y / 12.0), 0.09) * step(p.x, lenY);
-  float lenX = mod(floor(p.x / 12.0), 5.0) < 0.5 ? 14.0 : 7.0;
-  float tickT = step(fract(p.x / 12.0), 0.09) * step(css.y - p.y, lenX);
-  hud += (tickL + tickT) * 0.7;
-
-  // reperes d'angle du cadre
-  vec2 q = min(p, css - p) - vec2(14.0);
-  hud += bracket(q, 30.0, 1.6);
+  hud += grid * mix(0.09, 0.03, mask);
 
   // cible verrouillee (cadre + croix au centre)
   vec2 tc = u_target.xy * css;
@@ -211,7 +262,7 @@ void main() {
     step(dc.y, 0.7) * step(dc.x, 9.0) * step(3.0, dc.x),
     step(dc.x, 0.7) * step(dc.y, 9.0) * step(3.0, dc.y)
   );
-  float lockPulse = 0.8 + 0.2 * sin(u_time * 5.0);
+  float lockPulse = 0.85 + 0.15 * sin(u_time * 3.0);
   hud += (bracket(qt, 20.0, 1.6) + plus * 0.8) * u_lock * lockPulse;
 
   // reticule qui suit le curseur
@@ -220,19 +271,19 @@ void main() {
   float cdot = 1.0 - smoothstep(1.2, 2.2, rm);
   hud += (ring + arms + cdot) * u_hover;
 
-  col += GREEN * hud * 0.85;
+  float hudA = clamp(hud * 0.85, 0.0, 1.0) * edgeFade;
 
-  // vignette + grain
-  vec2 vc = uv - 0.5;
-  col *= 1.0 - dot(vc, vc) * 0.9;
-  col += (hash12(gl_FragCoord.xy + floor(u_time * 24.0)) - 0.5) * 0.025;
+  /* ---------- assemblage (alpha premultiplie) ---------- */
 
-  gl_FragColor = vec4(col, 1.0);
+  vec3 rgb = base * a + lineC * u_lineOn * edgeFade + GREEN * hud * 0.85 * edgeFade;
+  float A = clamp(a + lineA + hudA, 0.0, 1.0);
+
+  gl_FragColor = vec4(rgb, A);
 }
 `;
 
 /* ============================================================
-   PHOTO EN MODE SCANNER (WebGL)
+   PHOTO EN MODE SCANNER (WebGL), INCRUSTÉE DANS LE FOND
    ============================================================ */
 
 function PhotoGL({
@@ -262,8 +313,10 @@ function PhotoGL({
     let teardown: (() => void) | null = null;
 
     const setup = (img: HTMLImageElement): (() => void) | null => {
+      // canal alpha : les bords et les zones sombres laissent voir le fond
       const gl = canvas.getContext("webgl", {
-        alpha: false,
+        alpha: true,
+        premultipliedAlpha: true,
         antialias: false,
         depth: false,
         stencil: false,
@@ -375,13 +428,16 @@ function PhotoGL({
       const pad = (n: number) =>
         String(Math.max(0, Math.round(n))).padStart(3, "0");
 
-      /* ---------- curseur ---------- */
+      /* ---------- curseur (ressorts : mouvement continu, jamais d'a-coup) ---------- */
 
       let targetX = 0.5;
       let targetY = 0.5;
+      let targetHover = 0;
+      const mxS: Spring = { v: 0.5, vel: 0 };
+      const myS: Spring = { v: 0.5, vel: 0 };
+      const hovS: Spring = { v: 0, vel: 0 };
       let mouseX = 0.5;
       let mouseY = 0.5;
-      let targetHover = 0;
       let hover = 0;
 
       const onPointerMove = (e: PointerEvent) => {
@@ -404,9 +460,6 @@ function PhotoGL({
 
       /* ---------- rendu ---------- */
 
-      const sweep = (k: number) =>
-        k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
-
       let time = 0;
       let last = 0;
 
@@ -425,31 +478,32 @@ function PhotoGL({
           lock = 1;
         } else {
           time += dt;
-          const k = 1 - Math.exp(-dt * 8);
-          mouseX += (targetX - mouseX) * k;
-          mouseY += (targetY - mouseY) * k;
-          hover += (targetHover - hover) * (1 - Math.exp(-dt * 4));
+          mouseX = spring(mxS, targetX, 0.16, dt);
+          mouseY = spring(myS, targetY, 0.16, dt);
+          hover = clamp01(spring(hovS, targetHover, 0.22, dt));
 
           const t = time - GL_INTRO_DELAY;
 
           if (t >= 0 && t < GL_INTRO_TIME) {
-            // premier scan : la photo se revele de haut en bas
-            const e = sweep(t / GL_INTRO_TIME);
-            line = 1.05 - e * 1.1;
-            lineOn = 1;
+            // premier scan : la photo se revele de haut en bas, tout en douceur
+            const k = t / GL_INTRO_TIME;
+            const e = smoother(k);
+            line = 1.08 - e * 1.16;
+            lineOn = edgeIn(k);
             pct = e * 100;
           } else if (t >= GL_INTRO_TIME) {
             done = 1;
-            lock = Math.min(Math.max((t - GL_INTRO_TIME - 0.2) / 0.6, 0), 1);
+            lock = clamp01((t - GL_INTRO_TIME - 0.2) / 0.9);
 
-            // nouveaux passages de la ligne, de temps en temps
+            // passages suivants : une onde lumineuse qui traverse la photo
             const phase = t - GL_INTRO_TIME - GL_LOOP_WAIT;
             if (phase >= 0) {
               const u = phase % GL_LOOP_PERIOD;
               if (u < GL_LOOP_SWEEP) {
-                const e = sweep(u / GL_LOOP_SWEEP);
-                line = 1.05 - e * 1.1;
-                lineOn = 1;
+                const k = u / GL_LOOP_SWEEP;
+                const e = sineInOut(k);
+                line = 1.08 - e * 1.16;
+                lineOn = edgeIn(k);
                 pct = e * 100;
               }
             }
@@ -457,7 +511,11 @@ function PhotoGL({
         }
 
         setStatus(
-          lineOn ? `SCAN ${Math.round(pct)}%` : done ? "SCAN OK" : "SCAN 0%"
+          lineOn > 0.02
+            ? `SCAN ${Math.round(pct)}%`
+            : done
+            ? "SCAN OK"
+            : "SCAN 0%"
         );
 
         gl.uniform1f(uTime, time);
@@ -569,7 +627,7 @@ function PhotoGL({
     };
   }, [src]);
 
-  // plan B : l'image classique si WebGL n'est pas disponible
+  // plan B : l'image classique, mais fondue dans le décor
   if (fallback) {
     return (
       <Image
@@ -579,6 +637,7 @@ function PhotoGL({
         priority
         sizes="(min-width: 1024px) 28rem, 70vw"
         className="object-cover object-top"
+        style={{ WebkitMaskImage: FADE_MASK, maskImage: FADE_MASK }}
       />
     );
   }
@@ -595,15 +654,18 @@ function PhotoGL({
       {/* textes du scanner (HTML, par-dessus le canvas) */}
       <div
         aria-hidden
-        className="pointer-events-none absolute inset-0 font-mono text-[9px] uppercase tracking-widest text-green-400 sm:text-[10px]"
+        className="pointer-events-none absolute inset-0 font-mono text-[9px] uppercase tracking-widest text-green-400/90 sm:text-[10px]"
       >
-        <span ref={statusRef} className="absolute left-6 top-5">
+        <span ref={statusRef} className="absolute left-8 top-7">
           SCAN 0%
         </span>
-        <span className="absolute right-6 top-5 hidden sm:block">
+        <span className="absolute right-8 top-7 hidden sm:block">
           ID // {label}
         </span>
-        <span ref={coordsRef} className="absolute bottom-6 right-6 text-green-400/80">
+        <span
+          ref={coordsRef}
+          className="absolute bottom-10 right-8 text-green-400/70"
+        >
           X --- Y ---
         </span>
       </div>
@@ -660,21 +722,21 @@ function Typewriter({ words }: { words: string[] }) {
 }
 
 /* ============================================================
-   CADRE PHOTO
+   PHOTO (sans cadre : elle est incrustée dans le fond)
    ============================================================ */
 
 function PhotoFrame() {
   return (
     <div className="hero-photo relative mx-auto w-full max-w-[230px] opacity-0 sm:max-w-xs lg:max-w-md">
       <div className="photo-float relative">
-        {/* lueur derrière le cadre */}
+        {/* lueur derrière la photo, qui la relie au décor */}
         <div
           aria-hidden
-          className="absolute -inset-6 rounded-[2rem] bg-gradient-to-br from-red-500/30 via-fuchsia-700/10 to-transparent blur-3xl"
+          className="absolute -inset-10 rounded-[3rem] bg-gradient-to-br from-red-500/25 via-fuchsia-700/10 to-transparent blur-3xl"
         />
 
-        {/* cadre */}
-        <div className="relative aspect-[4/5] overflow-hidden rounded-2xl border border-red-500/30 bg-black/40 shadow-[0_0_60px_-15px_rgba(255,40,60,0.5)]">
+        {/* la photo : aucun cadre, aucune bordure, aucune ombre */}
+        <div className="relative aspect-[4/5]">
           {PHOTO ? (
             <PhotoGL
               src={PHOTO}
@@ -682,7 +744,10 @@ function PhotoFrame() {
               label={NAME.toUpperCase().replace(/\s+/g, "-")}
             />
           ) : (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-gradient-to-br from-red-950/60 to-black text-white/40">
+            <div
+              className="flex h-full w-full flex-col items-center justify-center gap-3 bg-gradient-to-br from-red-950/60 to-black text-white/40"
+              style={{ WebkitMaskImage: FADE_MASK, maskImage: FADE_MASK }}
+            >
               <svg
                 viewBox="0 0 24 24"
                 className="h-16 w-16"
@@ -699,24 +764,7 @@ function PhotoFrame() {
               </span>
             </div>
           )}
-
-          {/* léger dégradé en bas pour fondre l'image dans le fond */}
-          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-transparent" />
         </div>
-
-        {/* coins façon code */}
-        <span
-          aria-hidden
-          className="absolute -left-3 -top-4 font-mono text-3xl text-red-500"
-        >
-          &lt;
-        </span>
-        <span
-          aria-hidden
-          className="absolute -bottom-4 -right-3 font-mono text-3xl text-red-500"
-        >
-          /&gt;
-        </span>
 
         {/* badge de statut */}
         {STATUS && (
